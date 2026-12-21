@@ -24,7 +24,7 @@ from . import __version__, config
 
 PASS, WARN, FAIL = "PASS", "WARN", "FAIL"
 MIN_HOST = (3, 10)
-MIN_MCP = (1, 10)
+MIN_MCP = (1, 27)
 PROBE_MARK = "@@DOCTOR@@"
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 # Mirrors worker/jmag_worker.py + ops.Context.module(): JMAG home on sys.path, then `from jmag.designer import designer`.
@@ -91,9 +91,9 @@ def check_mcp() -> Check:
                      "pip install -e . in the repo venv (or rerun scripts/install.ps1)")
     if importlib.util.find_spec("mcp.server") is None:
         return Check("mcp package", FAIL, f"mcp {ver} installed but mcp.server is not importable",
-                     "reinstall: pip install --force-reinstall \"mcp>=1.10\"")
+                     "reinstall: pip install --force-reinstall \"mcp>=1.27\"")
     if _vtuple(ver) < MIN_MCP:
-        return Check("mcp package", WARN, f"mcp {ver} (needs >= 1.10)", "pip install -U \"mcp>=1.10\"")
+        return Check("mcp package", WARN, f"mcp {ver} (needs >= 1.27)", "pip install -U \"mcp>=1.27\"")
     return Check("mcp package", PASS, f"mcp {ver}")
 
 

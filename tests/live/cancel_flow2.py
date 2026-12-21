@@ -12,7 +12,7 @@ async def main(project, study):
 
             async def call(name, args, n=700):
                 res = await s.call_tool(name, args)
-                text = res.content[0].text
+                text = res.content[0].text if res.content else "[]"     # no dialogs: an empty list has no content
                 print(f"--- {name}\n{text[:n]}\n", flush=True)
                 return json.loads(text)
 
