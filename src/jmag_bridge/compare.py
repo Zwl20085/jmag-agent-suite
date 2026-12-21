@@ -25,11 +25,16 @@ def flatten_facts(facts: dict) -> dict:
               "nonlinear_max_iteration"):
         if k in facts:
             out[k] = facts[k]
-    for p in facts.get("parts", []) or []:
-        out[f"material[{p.get('name')}]"] = p.get("material")
+    seen: dict = {}
+    for p in facts.get("parts", []) or []:      # parts may share a name: number the repeats instead of hiding them
+        name = p.get("name")
+        seen[name] = seen.get(name, 0) + 1
+        out[f"material[{name}]" if seen[name] == 1 else f"material[{name}#{seen[name]}]"] = p.get("material")
     for c in facts.get("conditions", []) or []:
         key = f"condition[{c.get('name')}]"
         out[key + ".type"] = c.get("type")
+        if c.get("parts"):
+            out[key + ".parts"] = sorted(c["parts"])
         if c.get("link"):
             out[key + ".link"] = c["link"]
         for pr in c.get("properties", []) or []:
@@ -80,17 +85,22 @@ STATS = ("mean", "rms", "min", "max", "pk_pk", "ripple_pct_of_mean")
 def diff_stats(a: dict, b: dict) -> list[dict]:
     """a, b: {table: {column: waveform_stats}} -> rows {table, column, stat, a, b, delta, delta_pct}.
 
+    A difference below 1e-9 of the column's peak is rounding noise (the mean of an AC waveform) and counts as 0 %.
     Only tables/columns present in both are compared; missing ones are listed by compare_results.
     """
     rows = []
     for t in sorted(set(a) & set(b)):
         for c in sorted(set(a[t]) & set(b[t])):
+            peak = max((abs(v) for side in (a[t][c], b[t][c]) for k in ("min", "max", "rms")
+                        for v in [_num(side.get(k))] if v is not None), default=0.0)
             for s in STATS:
                 va, vb = _num(a[t][c].get(s)), _num(b[t][c].get(s))
                 if va is None or vb is None:
                     continue
                 row = {"table": t, "column": c, "stat": s, "a": va, "b": vb, "delta": vb - va}
                 row["delta_pct"] = round(100 * (vb - va) / abs(va), 4) if va else (0.0 if vb == va else None)
+                if s != "ripple_pct_of_mean" and abs(vb - va) <= 1e-9 * peak:
+                    row["delta_pct"] = 0.0
                 rows.append(row)
     return rows
 
@@ -100,6 +110,9 @@ def compare_results(a: dict, b: dict, threshold_pct: float = 1.0) -> dict:
     rows = diff_stats(a, b)
     big = [r for r in rows if r["delta_pct"] is None or abs(r["delta_pct"]) >= threshold_pct]
     missing = {"tables_only_in_a": sorted(set(a) - set(b)), "tables_only_in_b": sorted(set(b) - set(a))}
+    both = sorted(set(a) & set(b))
+    for side, p, q in (("a", a, b), ("b", b, a)):
+        missing[f"columns_only_in_{side}"] = {t: cols for t in both for cols in [sorted(set(p[t]) - set(q[t]))] if cols}
     return {"rows": rows, "significant": big, "threshold_pct": threshold_pct, **missing}
 
 

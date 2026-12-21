@@ -28,7 +28,8 @@ def awg_to_mm2(awg: float) -> float:
 
 
 def mm2_to_awg(mm2: float) -> float:
-    """Inverse of awg_to_mm2 (real-valued gauge; round up to the next integer for a wire at least this big)."""
+    """Inverse of awg_to_mm2 (real-valued gauge; larger numbers are thinner: round DOWN to the next integer for a wire at least
+    this big)."""
     if mm2 <= 0:
         raise ValueError("area must be > 0")
     d = math.sqrt(4 * mm2 / math.pi)
@@ -36,7 +37,7 @@ def mm2_to_awg(mm2: float) -> float:
 
 
 def _pp(poles: int | None, what: str) -> float:
-    if not poles or int(poles) != poles or poles % 2:
+    if not poles or poles < 0 or int(poles) != poles or poles % 2:
         raise ValueError(f"{what} needs poles = number of poles (even integer, e.g. poles=8)")
     return poles / 2
 
@@ -104,7 +105,7 @@ def convert(value: float, from_unit: str, to_unit: str, poles: int | None = None
     elif q == "area" and "awg" in (f, t):
         mm2 = awg_to_mm2(v) if f == "awg" else v * _LINEAR["area"][f] / 1e-6
         out = mm2_to_awg(mm2) if t == "awg" else mm2 * 1e-6 / _LINEAR["area"][t]
-        note = "AWG: d = 0.127 mm * 92^((36-n)/39), solid round wire"
+        note = "AWG: d = 0.127 mm * 92^((36-n)/39), solid round wire; larger gauge = thinner wire, so round down for at least this area"
     else:
         table = _LINEAR[q]
         out = v * table[f] / table[t]

@@ -65,7 +65,10 @@ def verdict_block(health: dict | None) -> str:
     return "\n".join(lines)
 
 
-def _copy_images(paths: list[str], dest: Path, prefix: str) -> list[tuple[str, str]]:
+def _copy_images(paths: list[str], dest: Path, prefix: str, used: set[str] | None = None) -> list[tuple[str, str]]:
+    """Copy images into the report folder; `used` holds the names taken in this report, so that two different
+    files with one name (run1/B.png, run2/B.png) do not overwrite each other."""
+    used = set() if used is None else used
     out = []
     for p in paths or []:
         src = Path(p)
@@ -73,7 +76,10 @@ def _copy_images(paths: list[str], dest: Path, prefix: str) -> list[tuple[str, s
             out.append((p, ""))
             continue
         dest.mkdir(parents=True, exist_ok=True)
-        target = dest / f"{_slug(prefix)}__{src.name}"
+        target, k = dest / f"{_slug(prefix)}__{src.name}", 2
+        while target.name.lower() in used:
+            target, k = dest / f"{_slug(prefix)}__{src.stem}_{k}{src.suffix}", k + 1
+        used.add(target.name.lower())
         shutil.copy2(src, target)
         out.append((p, f"images/{target.name}"))
     return out
@@ -96,7 +102,20 @@ def _passed(inv: dict) -> bool | None:
     return inv.get("ok")
 
 
-def _study_section(s: dict, img_dir: Path, include_images: bool, doubts: list[str]) -> str:
+def _invariant_state(inv: dict) -> str:
+    """'passed' | 'FAILED' | 'NOT JUDGED' (no outcome, or health.* said the inputs could not decide it)."""
+    if _unwrap(inv).get("unverified") or _passed(inv) is None:
+        return "NOT JUDGED"
+    return "passed" if _passed(inv) else "FAILED"
+
+
+def _invariants_cell(study: dict) -> str:
+    states = [_invariant_state(i) for i in study.get("invariants") or []]
+    return ", ".join(f"{states.count(k)} {k}" for k in ("FAILED", "NOT JUDGED", "passed") if k in states) or "none run"
+
+
+def _study_section(s: dict, img_dir: Path, include_images: bool, doubts: list[str],
+                   used: set[str] | None = None) -> str:
     name = s.get("name", "?")
     md = [f"## Study `{name}`\n"]
     if s.get("error"):
@@ -123,13 +142,18 @@ def _study_section(s: dict, img_dir: Path, include_images: bool, doubts: list[st
                         [[i.get("check"), _passed(i), {k: v for k, v in i.items()
                                                       if k not in ("check", "ok", "passed", "verdict")}]
                          for i in inv]))
-        doubts += [f"{name}: invariant {i.get('check')} failed" for i in inv if _passed(i) is False]
+        doubts += [f"{name}: invariant {i.get('check')} failed" for i in inv if _invariant_state(i) == "FAILED"]
+        doubts += [f"{name}: invariant {i.get('check')} not judged ({i.get('reason') or 'no outcome given'})"
+                   for i in inv if _invariant_state(i) == "NOT JUDGED"]
     for missing in s.get("unverified") or []:
         what = {"post-check": "jmag_check(stage='post')", "physics-check": "jmag_physics_check"}.get(missing, missing)
         doubts.append(f"{name}: {missing} not run on these results this session ({what})")
     if s.get("convergence"):
         md.append("### Convergence\n")
-        md.append("```json\n" + json.dumps(s["convergence"], indent=1, default=str)[:3000] + "\n```\n")
+        text = json.dumps(s["convergence"], indent=1, default=str)
+        md.append("```json\n" + text[:3000] + "\n```\n")
+        if len(text) > 3000:
+            md.append(f"(truncated: first 3000 of {len(text)} characters)\n")
     rs = s.get("result_summary") or {}
     if rs:
         md.append("### Results (source: study / table / column)\n")
@@ -143,7 +167,7 @@ def _study_section(s: dict, img_dir: Path, include_images: bool, doubts: list[st
         md.append(table(list(sw.get("columns", [])), sw.get("rows", [])))
     if include_images and s.get("images"):
         md.append("### Images\n")
-        for src, rel in _copy_images(s["images"], img_dir, name):
+        for src, rel in _copy_images(s["images"], img_dir, name, used):
             if rel:
                 md.append(f"![{Path(src).name}]({rel})\n")
             else:
@@ -179,10 +203,17 @@ def build_report(out_dir: str, title: str, studies: list[dict], notes: str | lis
     out.mkdir(parents=True, exist_ok=True)
     img_dir = out / "images"
     open_doubts = list(doubts or [])
-    sections = [_study_section(s, img_dir, include_images, open_doubts) for s in studies]
-    verdicts = {s.get("name", "?"): verdict_of(s) for s in studies}
+    used: set[str] = set()
+    sections = [_study_section(s, img_dir, include_images, open_doubts, used) for s in studies]
+    verdicts: dict[str, str] = {}
+    for s in studies:                 # two studies may share a name (two models): neither verdict may hide the other
+        name, k = s.get("name", "?"), 2
+        while name in verdicts:
+            name, k = f"{s.get('name', '?')} ({k})", k + 1
+        verdicts[name] = verdict_of(s)
     md = [f"# {title}\n", f"Generated {time.strftime('%Y-%m-%d %H:%M')} by JMAG Agent Suite.\n",
-          "## Verdict overview\n", table(["study", "verdict"], [[k, v] for k, v in verdicts.items()])]
+          "## Verdict overview\n", table(["study", "verdict", "physics invariants"],
+                [[k, v, _invariants_cell(s)] for (k, v), s in zip(verdicts.items(), studies)])]
     if not studies:
         open_doubts.append("the report covers no studies")
     md += sections
@@ -204,6 +235,6 @@ def build_report(out_dir: str, title: str, studies: list[dict], notes: str | lis
     md.append(_appendix(journal, script))
     path = out / "report.md"
     path.write_text("\n".join(md), encoding="utf-8")
-    images = sorted(str(p) for p in img_dir.glob("*")) if img_dir.is_dir() else []
+    images = sorted(str(p) for p in img_dir.glob("*") if p.name.lower() in used) if img_dir.is_dir() else []
     return {"path": str(path), "out_dir": str(out), "verdicts": verdicts, "open_doubts": open_doubts,
             "images": images, "replay_script": script}
