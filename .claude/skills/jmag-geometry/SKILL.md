@@ -1,6 +1,6 @@
 ---
 name: jmag-geometry
-description: Writes scripts that draw electrical-machine and magnetic-device geometry outside JMAG (DXF for 2D, STEP for 3D) plus a labels JSON of inside-points, so JMAG imports it with predictable, nameable parts. Covers parametric templates (SPM, IPM V / flat-bar with bridges and pockets, induction cage, SynRM barriers, EI/C inductor, solenoid plunger), symmetry sectors and the import rules. Use whenever the user wants to create or parametrise a motor, generator, inductor, transformer or actuator cross-section or 3D model for JMAG, convert CAD for JMAG, or asks why imported parts are missing, merged or unnamed - even if they only say "draw the stator" or "make the geometry".
+description: Draw geometry for JMAG outside JMAG (DXF for 2D, STEP for 3D, plus labels JSON). Use to draw or parametrise a stator, rotor, magnet, coil, core or plunger (SPM, IPM, induction cage, SynRM, inductor, transformer, solenoid), inspect or convert a DXF, STEP or CAD file, pick a symmetry sector, or fix parts that import missing, merged or unnamed.
 ---
 
 # Geometry for JMAG, drawn outside JMAG

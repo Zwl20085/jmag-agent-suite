@@ -66,7 +66,8 @@ Work through in this order (each step is cheap):
   `FEMCoilInductance`, `StoredEnergy`); display names return empty data silently.
 - `Stored Energy` needs study property `Energy: 1` before the run.
 - No `Torque` table without a Torque condition (NO_TORQUE_COND info).
-- An aborted run keeps only the solved steps; a cancelled run has none.
+- An aborted or cancelled run can keep the steps solved so far (`jmag_cancel_run` answers 'Yes, and open
+  results'): they are partial (RUN_INTERRUPTED), so re-run before quoting anything.
 - A 3-phase source's own current column is the phase sum (zero when balanced) - not a fault.
 
 ## 7. Import problems
