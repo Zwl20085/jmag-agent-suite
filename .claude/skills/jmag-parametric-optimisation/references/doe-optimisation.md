@@ -23,8 +23,8 @@ Include the baseline as a case. Fix the random seed of any LHS and report it.
 
 - `t_case = t_solve (+ t_import + t_setup for geometry cases) + t_post`; measure on the
   baseline, do not guess (2D transient motor load point: minutes; 3D: hours).
-- `T_total = N x t_case / parallel`; parallel solves are limited by licences and RAM
-  (`jmag_capabilities`), and JMAG's own `UseMultiCPU` / `MultiCPU` per solve competes for cores.
+- `T_total = N x t_case`: `jmag_run_cases` solves the cases one after another (the bridge has no
+  parallel batch). JMAG's own `UseMultiCPU` / `MultiCPU` can shorten each solve.
 - Cut cost: fewer steps (one electrical period after a converged start; time-periodic settings
   `TimePeriodicEEC` exist as study properties), symmetry sectors, coarser DOE then refine
   locally, static instead of transient where the metric allows (e.g. Ld/Lq, force).

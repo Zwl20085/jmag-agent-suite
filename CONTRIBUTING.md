@@ -3,7 +3,7 @@
 ## Dev install and tests
 
 ```powershell
-python -m venv .venv; .venv\Scripts\pip install -e ".[dev]"   # Python >= 3.10
+python -m venv .venv; .venv\Scripts\pip install -e ".[dev,plots]"   # Python >= 3.10
 .venv\Scripts\python -m pytest                                 # offline, no JMAG needed
 ```
 
@@ -22,7 +22,9 @@ on Python 3.8. The server (`server.py` and everything else) targets Python >= 3.
 2. Expose it in `server.py` with an LLM-oriented docstring; add to `READ_ONLY_OPS` if it is read-only.
 3. Rules and invariants go in `health.py` with tests in `tests/test_health.py`; numeric limits live in
    `health.THRESHOLDS` (the README quotes them, a test checks the match).
-4. Document it in `.claude/skills/jmag-simulation/references/`.
+4. Document it in `.claude/skills/jmag-simulation/references/`, add its line to
+   `.claude/skills/jmag/references/tool-map.md` and to the tool table of both READMEs (with the count);
+   `tests/test_tool_names.py` and `tests/test_versions.py` check the names.
 
 ## Verified vs unverified documentation
 

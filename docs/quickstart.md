@@ -39,7 +39,7 @@ Or run the SPM example from a terminal in the repository:
 `--keep-open` leaves JMAG open. The script draws a 12-slot / 4-pole SPM motor outside JMAG, imports it, names the
 parts, sets materials and magnet orientation, builds a three-phase circuit with FEM coils, runs at 1500 rpm, then
 checks power balance and the analytic torque. The README reports torque 1.774 Nm against 1.777 Nm from flux linkage
-(0.2 %) on JMAG-Designer 23.0. Other versions and meshes may give slightly different numbers.
+(0.2 %) on JMAG-Designer 23.0; the script now fixes the slide-mesh division and gives 1.773 against 1.777 Nm. Other versions and meshes may give slightly different numbers.
 
 ## 4. Prompts to try
 

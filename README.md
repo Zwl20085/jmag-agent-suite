@@ -34,6 +34,8 @@ English | [简体中文](README.zh-CN.md)
 </td>
 </tr></table>
 
+**First result:** [install](#install) (one PowerShell script), restart Claude Code, and ask *run the JMAG self-test*.
+
 ## What you can ask
 
 > *Here is my motor geometry script. Build a Transient2D load point at 1500 rpm, 10 A peak, 50 mm stack, and prove the torque is right.*
@@ -83,6 +85,9 @@ cd jmag-agent-suite
 .\scripts\install.ps1          # venv + package, registers MCP server "jmag", installs the 10 skills
 ```
 
+With another MCP client (no Claude Code CLI), run `.\scripts\install.ps1 -NoMcp` and register the server as
+[docs/other-clients.md](docs/other-clients.md) shows.
+
 Restart Claude Code and ask: *run the JMAG self-test*. Six known-answer checks prove the toolchain and licence.
 Next: [quickstart](docs/quickstart.md) · [troubleshooting](docs/install-troubleshooting.md) · [other clients](docs/other-clients.md).
 
@@ -121,7 +126,7 @@ Any MCP client can run `<venv python> -m jmag_bridge` (stdio). Copy `.claude/ski
 
 | Env var | Purpose |
 |---|---|
-| `JMAG_HOME` | JMAG installation folder (auto-detected under `C:`/`D:`/`E:` `\Program Files\JMAG-Designer*`) |
+| `JMAG_HOME` | JMAG installation folder (auto-detected as `JMAG-Designer*` under `C:`/`D:`/`E:` `\Program Files`, or directly under `C:\`/`D:\`) |
 | `JMAG_PYTHON` | override JMAG's bundled `python3.8\python.exe` |
 | `JMAG_BRIDGE_HOME` | state, logs, journal, docs index (default `%LOCALAPPDATA%\jmag-agent-suite`; an older `jmag-mcp-bridge` folder is reused if present) |
 
@@ -157,7 +162,7 @@ The bridge checks at seven levels, cheapest first. The agent climbs the ladder a
 |---|---|---|
 | C-core inductor, transient + circuit | ψ/i vs. static L · KVL residual | 1.000005 · 2.7 × 10⁻⁷ |
 | 12s/4p SPM, 1500 rpm, 10 A | torque vs. `3/2·p·ψ₁·I` | 1.774 vs. 1.777 Nm (0.2 %) |
-| | electromechanical power balance | 0.12 % |
+| | electromechanical power balance | 0.2 % |
 | | max \|B\|, bridge vs. JMAG contour (steps 40, 129) | 2.204 T, identical to all digits |
 | | J in a coil side vs. N·I / area | 1.4368 × 10⁶ A/m², matches the export |
 | 12s/4p SPM, `jmag_experiment` | back-EMF at 1500 rpm | 13.0 V rms per phase, 120° apart, `E = ωψ` consistent |

@@ -1,6 +1,6 @@
 ---
 name: jmag-experiments
-description: Standard virtual tests in JMAG-Designer through the jmag MCP tools - cogging torque, open-circuit back-EMF, Ld/Lq and inductance, load point and torque vs current angle, torque-speed envelope, induction-machine no-load and locked-rotor, transformer open/short-circuit, inductor L(I), solenoid force-stroke and coupled-coil (wireless power) coupling factor. Gives setup, step/period rules, sign conventions, expected ranges and the invariant to report for each, and says which are one call (jmag_experiment) and which are manual recipes. Use when the user asks for any of these tests or for "the usual characterisation" of a motor, inductor, transformer or actuator.
+description: Standard virtual tests in JMAG. Use to run cogging torque, open-circuit back-EMF, Ld/Lq or inductance, load point, torque vs current angle (MTPA), torque-speed curve, induction machine no-load or locked-rotor, transformer open or short circuit, inductor L(I), solenoid force-stroke, wireless-power coupling factor k, or the usual characterisation of a motor, inductor, transformer or actuator.
 ---
 
 # Standard experiments
@@ -31,9 +31,9 @@ underlying study with `jmag-simulation` first; run tests on **duplicates**
 only what the test needs (everything read back), solves and returns named metrics with the
 matching invariant:
 - `cogging` {slots, poles, rpm? (60), steps_per_span? (90)}: zero current, one cogging period.
-- `back_emf` {poles, rpm, periods?, steps_per_period?}: zero current; psi1, E1 = omega_e psi1,
+- `back_emf` {poles, rpm? (1000), periods? (1), steps_per_period? (60)}: zero current; psi1, E1 = omega_e psi1,
   THD, phase imbalance, E = omega psi vs `VP_<coil>` probes.
-- `load_point` {current_peak, phase_u_deg, rpm, periods? (2), steps_per_period? (60)}: torque
+- `load_point` {current_peak, phase_u_deg, rpm? (1000), periods? (2), steps_per_period? (60)}: torque
   mean / pk-pk / ripple over the last period + power balance.
 - `inductance_static` on a Static study with `Current` conditions: {current_peak, conditions}
   -> L; or {current_peak, phases: {U: [...], V: [...], W: [...]}, d_axis_elec_deg} -> Ld, Lq,
@@ -78,9 +78,9 @@ codes) and open doubts. `jmag_plot` for waveforms/spectra, `jmag_make_report` fo
 
 | Test | Invariant | Normal |
 |---|---|---|
-| Cogging | mean over one cogging period ~ 0; period = 360/LCM(Q,2p) mech | |mean| < 5 % of pk-pk |
+| Cogging | mean over one cogging period ~ 0; period = 360/LCM(Q,2p) mech | \|mean\| < 5 % of pk-pk |
 | Back-EMF | `E_1 = omega_e psi_1`; probe voltage = dpsi/dt at i = 0 (KVL) | < 1 %; KVL ~1e-7 |
-| Load point | power balance `<sum i dpsi/dt> = <T> omega` | < 1-5 % |
+| Load point | power balance `<sum i dpsi/dt> = <T> omega` (UNVERIFIED at zero current or without torque) | < 1-5 % |
 | Load point | `T` vs `3/2 p (psi_d i_q - psi_q i_d)` | < 2-5 % |
 | Inductance (static) | energy `W = 1/2 sum i psi` | < 1 % linear, few % saturated |
 | Transformer / coupled coils | `M12 = M21`, `k <= 1` | reciprocity < 1 % |

@@ -34,6 +34,8 @@
 </td>
 </tr></table>
 
+**第一个结果：** 先[安装](#安装)（运行一个 PowerShell 脚本），重启 Claude Code，然后提问 *run the JMAG self-test*（运行 JMAG 自检）。
+
 ## 可以这样提问
 
 > *这是我的电机几何脚本。建立一个 Transient2D 工况点：1500 rpm，峰值 10 A，叠厚 50 mm，并证明转矩是对的。*
@@ -82,6 +84,9 @@ cd jmag-agent-suite
 .\scripts\install.ps1          # venv + package, registers MCP server "jmag", installs the 10 skills
 ```
 
+使用其他 MCP 客户端（没有 Claude Code CLI）时，运行 `.\scripts\install.ps1 -NoMcp`，再按
+[docs/other-clients.md](docs/other-clients.md) 注册服务器。
+
 重启 Claude Code 并提问：*run the JMAG self-test*（运行 JMAG 自检）。六项已知答案检查会证明工具链和许可证可用。
 下一步：[快速上手](docs/quickstart.md) · [故障排查](docs/install-troubleshooting.md) · [其他客户端](docs/other-clients.md)。
 
@@ -119,7 +124,7 @@ claude mcp add jmag --scope user -- "$PWD\.venv\Scripts\python.exe" -m jmag_brid
 
 | 环境变量 | 用途 |
 |---|---|
-| `JMAG_HOME` | JMAG 安装文件夹（自动在 `C:`/`D:`/`E:` 的 `\Program Files\JMAG-Designer*` 下查找） |
+| `JMAG_HOME` | JMAG 安装文件夹（自动查找 `C:`/`D:`/`E:` 的 `\Program Files` 下或 `C:\`/`D:\` 根目录下的 `JMAG-Designer*`） |
 | `JMAG_PYTHON` | 覆盖 JMAG 自带的 `python3.8\python.exe` |
 | `JMAG_BRIDGE_HOME` | 状态、日志、journal、文档索引（默认 `%LOCALAPPDATA%\jmag-agent-suite`；若存在旧的 `jmag-mcp-bridge` 文件夹则继续使用） |
 
@@ -155,7 +160,7 @@ claude mcp add jmag --scope user -- "$PWD\.venv\Scripts\python.exe" -m jmag_brid
 |---|---|---|
 | C 形铁心电感，瞬态 + 电路 | ψ/i 与静态 L 之比 · KVL 残差 | 1.000005 · 2.7 × 10⁻⁷ |
 | 12s/4p SPM，1500 rpm，10 A | 转矩与 `3/2·p·ψ₁·I` 对比 | 1.774 对 1.777 Nm（0.2 %） |
-| | 机电功率平衡 | 0.12 % |
+| | 机电功率平衡 | 0.2 % |
 | | 最大 \|B\|，桥接层与 JMAG 云图对比（第 40、129 步） | 2.204 T，逐位相同 |
 | | 线圈边内 J 与 N·I / 面积对比 | 1.4368 × 10⁶ A/m²，与导出值一致 |
 | 12s/4p SPM，`jmag_experiment` | 1500 rpm 时的反电动势 | 每相 13.0 V rms，相间 120°，`E = ωψ` 自洽 |

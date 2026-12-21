@@ -1,6 +1,6 @@
 ---
 name: jmag-postprocess
-description: Reading and reporting JMAG-Designer results through the jmag MCP tools - result tables and their internal keys (LineCurrent, TerminalVoltage, FEMCoilFlux, Torque ...), choosing the steady-state window, FFT / ripple / harmonics, reading contour plots (and their corner singularities), plots with jmag_plot, CSV export, study comparison with jmag_compare, and the final report with jmag_make_report (every number with its source, FAIL/CHECK never omitted). Use whenever the user asks what a result means, wants waveforms, spectra, ripple, plots, a comparison of two runs, exported data, or a write-up / report of a JMAG simulation.
+description: Read, plot and report JMAG results. Use for waveforms, FFT, harmonics, THD, torque ripple, field and contour plots, flux lines, air-gap flux density, result tables, CSV export, comparing two studies or writing a simulation report, and when the user asks what a result means.
 ---
 
 # Post-processing and reporting
@@ -37,8 +37,9 @@ the study, the table, the column, the time window and the check that supports it
 ## Harmonics and ripple
 
 - `last_period.harmonic_amplitudes[k]` is the peak amplitude of order k of the electrical
-  frequency, k = 0 (mean) to 9 only; for higher orders (12th torque ripple, slot harmonics)
-  export the table and use `jmag_plot` or your own FFT over whole periods.
+  frequency, k = 0 (mean) to 9 by default. For higher orders (12th torque ripple, slot harmonics)
+  pass `n_harmonics` to `jmag_get_result` (up to 64 = orders 0..63, also limited by samples per
+  period / 2). An order above the limit is not reported, which is not the same as zero.
 - Torque ripple: `ripple_pct_of_mean` and pk-pk; 3-phase machines ripple at 6k x f_e; cogging
   at `LCM(Q, 2p)/p` x f_e. Orders that are not multiples of 6 point at unbalance or wrong phase
   sequence.
@@ -106,8 +107,8 @@ verified yet); `quantities=['key:<id>:element:0']` reads any jplot key (KeyList.
 
 `jmag_make_report(title, studies, out_dir, ...)` writes `report.md` + `images/` + `replay.py`:
 per study the setup table, pre/post verdicts with every finding, convergence, statistics naming
-their table/column, contour and circuit images. Run the physics checks first and pass them in
-(`invariants={study: [jmag_physics_check results]}`); add `sweeps` (tables), `notes` and
+their table/column, contour and circuit images. Run the physics checks first: results recorded in
+this session are picked up, or pass them (`invariants={study: [jmag_physics_check results]}`); add `sweeps` (tables), `notes` and
 `doubts` (merged with automatic ones). Before handing it over, walk the checklist in
 `references/deliverable-checklist.md`. Non-negotiable:
 1. Every number has its source (study / table / column / window) and unit.

@@ -16,12 +16,17 @@ only infos (or nothing). `jmag_run` refuses to start on a FAIL pre-check unless 
 ran; `passed` is false on FAIL (true on PASS and CHECK) and `hint` lists the fixes of the error findings (of the
 warnings for CHECK).
 
+`jmag_physics_check` has a third verdict: PASS / FAIL / **UNVERIFIED** (`passed: false`, `unverified: true`). UNVERIFIED
+means the data could not decide the invariant (all currents zero, less than one electrical period, active power below 1 %
+of the apparent power, no coil in both tables): it neither held nor failed. `hint` says which run to check instead.
+
 ## 2. Call-level error types (`error.type`)
 
 | Type | Meaning | Action |
 |---|---|---|
 | `JmagError` | JMAG logged an error while the op ran (message-log diff); partial result attached | read `jmag_messages`; treat the result as invalid |
 | `OpError` | the bridge refused or detected a failure (unknown name, missing part, read-back mismatch, no results) | follow `hint` (closest names listed; never empty: default "see jmag_messages; the tool docstring lists the preconditions") |
+| `UnknownArgument` | the call used an argument name the tool does not have; nothing was run | take the suggested name ("did you mean") or one from the list in `hint` |
 | `BadArguments` | wrong/missing tool arguments | check them against the jmag_* tool's description; the hint also names the worker op and its first doc line |
 | `JmagCrashed` | the Designer process died during the call | `jmag_connect(launch_new=true)`, reopen the saved project, `jmag_cleanup` |
 | timeout (message "did not answer within ...") | worker got no answer; dialogs attached | `jmag_dialogs` / `jmag_screenshot`, close the dialog, `jmag_connect` (the worker was restarted) |
@@ -58,13 +63,16 @@ warnings for CHECK).
 
 | Code | Level | Meaning |
 |---|---|---|
-| NO_RESULT | error | the study has no results (failed or cancelled) |
+| NO_RESULT | error | the study has no results (the solve failed or never produced any) |
+| CHECK_NOT_RUN | error | the solver report or the result tables could not be read (usually the connection was lost): nothing was judged and the study stays unverified. `jmag_status` / `jmag_connect`, then `jmag_check(stage='post')` |
+| CHECK_PARTIAL | warning | a part of the check was skipped (the setup or the tables named in the message could not be read): the rest was judged. Repeat the check |
 | STEPS_CHANGED | warning | result rows != configured steps (JMAG retimed motion, or the run stopped early) - use the returned time axis |
-| RUN_INCOMPLETE | error | Transient run with results whose solver `jmonitor` counts fewer finished steps than configured, and no STEP_AUTO_UPDATED message (then the configured count is not the total): the run stopped early even if no message says so. `jmag_run_status` sets `run_incomplete` / `ok: false`; `jmag_run_cases` marks such a case `interrupted`. Text-independent cross-check of RUN_INTERRUPTED, unverified live |
+| RUN_INCOMPLETE | error | Transient run with results whose solver `jmonitor` counts fewer finished steps than configured, and no STEP_AUTO_UPDATED message (then the configured count is not the total): the run stopped early even if no message says so. `jmag_run_status` sets `run_incomplete` / `ok: false`; `jmag_run_cases` marks such a case `interrupted`. Text-independent cross-check of RUN_INTERRUPTED (seen on 23.0, 2026-12-21, after a cancel) |
 | ITERATION_LIMIT | warning | steps where Newton hit `NonlinearMaxIteration` (listed) |
 | ZERO_CURRENT | warning / error | every column of a circuit-current table is identically zero: warning (expected for cogging / open-circuit runs), error when every flux-linkage table is zero too |
 | NON_FINITE | error | NaN or Inf in a result column |
 | NOT_STEADY | warning (torque, flux linkage) / info (circuit current) | last two electrical periods differ > 2 %: simulate more periods before quoting means. Needs the electrical frequency (given, or derived as FE_DERIVED) |
+| STEADY_NOT_CHECKED | info | the results of the listed tables hold less than two electrical periods, so NOT_STEADY could not be judged: simulate >= 2 periods before calling a mean steady state |
 | TORQUE_ZERO | warning | a torque table is identically zero, or flat (pk-pk <= 1e-9 x max(1, max abs), at least 2 rows) in every column, while a Torque condition exists: Torque condition not on the moving parts, no excitation, AngularVelocity 0, or a symmetric rotor position in a static study |
 | FE_DERIVED | info | the post check derived the electrical frequency (see section 3) |
 | SOLVER_ERROR / SOLVER_WARNING | error / warning | a solver message not in the known list - read it |
