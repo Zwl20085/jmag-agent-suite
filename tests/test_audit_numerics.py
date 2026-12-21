@@ -267,8 +267,8 @@ def test_material_tables_in_wrong_units_warn():
 
 def test_compare_ignores_rounding_noise_and_lists_lost_columns():
     ac = [math.sin(2 * math.pi * k / 60) for k in range(60)]
-    a, b = health.waveform_stats(ac), health.waveform_stats(ac[7:] + ac[:7])
-    assert a["mean"] != b["mean"]
+    # The means of two equal AC waveforms differ by rounding only; which values come out depends on the platform.
+    a, b = {**health.waveform_stats(ac), "mean": 5.2e-17}, {**health.waveform_stats(ac), "mean": -3.1e-17}
     r = compare.compare_results({"I": {"U": a, "V": a}}, {"I": {"U": b}})
     assert not [x for x in r["significant"] if x["stat"] == "mean"]
     assert r["columns_only_in_a"] == {"I": ["V"]} and r["columns_only_in_b"] == {}
