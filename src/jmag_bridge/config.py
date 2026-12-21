@@ -5,6 +5,9 @@ import glob
 import json
 import os
 import re
+import threading
+import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -76,17 +79,57 @@ def state_dir() -> Path:
     return p
 
 
-def load_state() -> dict:
+#: Windows refuses to replace (and for a moment to open) a file that another process has open or is replacing.
+STATE_TRIES = 10
+STATE_RETRY_S = 0.05
+_STATE_LOCK = threading.Lock()
+
+
+def _read_state() -> dict:
+    """state.json; {} when it does not exist or is damaged. OSError when it stays unreadable."""
     f = state_dir() / "state.json"
+    for k in range(STATE_TRIES):
+        try:
+            st = json.loads(f.read_text())
+            return st if isinstance(st, dict) else {}
+        except FileNotFoundError:
+            return {}
+        except ValueError:          # damaged, or just being written by the fallback of save_state
+            if k >= 2:
+                return {}
+        except OSError:
+            if k == STATE_TRIES - 1:
+                raise
+        time.sleep(STATE_RETRY_S)
+    return {}
+
+
+def load_state() -> dict:
     try:
-        st = json.loads(f.read_text())
-    except (OSError, ValueError):
+        return _read_state()
+    except OSError:
         return {}
-    return st if isinstance(st, dict) else {}
 
 
 def save_state(**kw) -> None:
-    st = {**load_state(), **kw}
-    tmp = state_dir() / f"state.json.{os.getpid()}.tmp"  # replaced in one step: another server may read it right now
-    tmp.write_text(json.dumps(st, indent=2))
-    os.replace(tmp, state_dir() / "state.json")
+    """Merge kw into state.json. The file is replaced in one step, because another server may read it right now; while a
+    reader holds it open Windows refuses that, so it is retried (up to 0.5 s) and then written in place. OSError when
+    that fails too: callers report it, they do not fail because of it."""
+    with _STATE_LOCK:
+        target = state_dir() / "state.json"
+        text = json.dumps({**_read_state(), **kw}, indent=2)
+        tmp = target.with_name(f"state.json.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            tmp.write_text(text)
+            for _ in range(STATE_TRIES):
+                try:
+                    os.replace(tmp, target)
+                    return
+                except PermissionError:
+                    time.sleep(STATE_RETRY_S)
+            target.write_text(text)
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:         # already renamed, or held by a virus scanner
+                pass

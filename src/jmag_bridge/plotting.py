@@ -164,24 +164,54 @@ def _csv_number(cell: str, decimal_comma: bool) -> float | None:
         return None
 
 
+def _csv_rows(text: str, delim: str) -> list[tuple[int, list[str]]]:
+    rd = csv.reader(io.StringIO(text, newline=""), delimiter=delim)
+    return [(rd.line_num, r) for r in rd if any(c.strip() for c in r)]
+
+
+def _csv_delimiter(text: str) -> str:
+    """Tab or ';' when at least two lines hold it, else ','. A comma file padded with tabs ("0.0,\t1.5") stays a comma
+    file: every line with a tab has the same number of commas, and tabs only surround the cells."""
+    delim = next((d for d in ("\t", ";") if sum(d in ln for ln in text.splitlines()) >= 2), ",")
+    if delim == "\t":
+        padded = [r for _, r in _csv_rows(text, ",") if any("\t" in c for c in r)]
+        if len({len(r) for r in padded}) == 1 and len(padded[0]) > 1 and not any("\t" in c.strip() for r in padded for c in r):
+            return ","
+    return delim
+
+
+def _numeric_header(nums: list[list[float | None]]) -> bool:
+    """True when the first row, although all numbers, names the columns: its first cell is blank (an unnamed index) or
+    does not continue the x column. "0,1 / 1,2 / 2,3" is data without a header: its first row must not vanish."""
+    x = [r[0] for r in nums[:3]]
+    if None in nums[0] or len(nums) < 2 or x[1] is None:
+        return False
+    if math.isnan(x[0]):
+        return True
+    if len(x) < 3 or x[2] is None:
+        return x[0] == x[1]
+    return not (x[0] < x[1] < x[2] or x[0] > x[1] > x[2])
+
+
 def load_csv(path: str) -> dict:
     """Read a CSV (first column = x, the rest = numeric series; header row required).
 
     Returns {"x_name", "x", "columns": {name: [...]}}. Works with jmag_export_results files, with JMAG's own tables
-    (title rows above the header are skipped) and with ';' or tab separated files, where a comma is the decimal sign.
+    (title rows above the header are skipped), with numbers as column names, and with ';' or tab separated files, where
+    a comma is the decimal sign (refused when such a file also uses a decimal point: "1,500" could be 1.5 or 1500).
     Empty cells become NaN; text cells, ragged rows and repeated column names raise ValueError with the line number.
     """
     with open(path, "rb") as f:
         text = _decode_csv(f.read())
-    delim = next((d for d in ("\t", ";") if sum(d in ln for ln in text.splitlines()) >= 2), ",")
-    rd = csv.reader(io.StringIO(text, newline=""), delimiter=delim)
-    rows = [(rd.line_num, r) for r in rd if any(c.strip() for c in r)]
+    delim = _csv_delimiter(text)
+    rows = _csv_rows(text, delim)
     if len(rows) < 2:
         raise ValueError(f"{path}: needs a header row and at least one data row")
     nums = [[_csv_number(c, delim != ",") for c in r] for _, r in rows]
     # the header is the last row before the data; everything above it must be text (title rows)
     first = next((k for k, r in enumerate(nums) if k > 0 and r[0] is not None and math.isfinite(r[0])), None)
-    if first is None or None not in nums[first - 1] or any(v is not None and math.isfinite(v) for r in nums[:first - 1] for v in r):
+    if first is None or not (None in nums[first - 1] or (first == 1 and _numeric_header(nums))) \
+            or any(v is not None and math.isfinite(v) for r in nums[:first - 1] for v in r):
         raise ValueError(f"{path}: no header row followed by numeric data")
     head = [h.strip() for h in rows[first - 1][1]]
     if len(set(head)) != len(head):
@@ -192,6 +222,11 @@ def load_csv(path: str) -> dict:
                              + (" (decimal comma in a comma-separated file?)" if delim == "," and len(r) > len(head) else ""))
         if None in vals or not math.isfinite(vals[0]):
             raise ValueError(f"{path}, line {line}: not numeric: {r}")
+    if delim != ",":
+        signs = {ch: line for line, r in reversed(rows[first:]) for c in r for ch in ".," if ch in c}
+        if len(signs) == 2:
+            raise ValueError(f"{path}: decimal point (line {signs['.']}) and comma (line {signs[',']}) in one file: "
+                             "is the comma a thousands separator? write all numbers one way")
     data = nums[first:]
     return {"x_name": head[0], "x": [r[0] for r in data],
             "columns": {head[j]: [r[j] for r in data] for j in range(1, len(head))}}

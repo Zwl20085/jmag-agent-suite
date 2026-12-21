@@ -151,12 +151,12 @@ def set_props(obj, values, strict=True):
     report = {}
     unknown = dict((k, close_matches(k, names)) for k in values if names and k not in names)
     if unknown and strict:  # before anything is written: a typo must not leave half of the values applied
-        raise OpError("unknown property name(s): %s (nothing was applied)" % ", ".join(sorted(unknown)),
+        raise OpError("unknown property name(s): %s (no property was set)" % ", ".join(sorted(unknown)),
                       "closest matches: %s. Use jmag_get_properties to list valid names." % json.dumps(unknown),
                       data={"applied": report})
     bad = [k for k, v in values.items() if isinstance(v, dict) and not ("unit" in v and "value" in v)]
     if bad:
-        raise OpError("value of %s is an object without 'value' and 'unit' (nothing was applied)" % ", ".join(bad),
+        raise OpError("value of %s is an object without 'value' and 'unit' (no property was set)" % ", ".join(bad),
                       "pass a number, a string, a table [[..], ..] or {\"value\": 5, \"unit\": \"mm\"}")
     for key, val in values.items():
         if key in unknown:
@@ -965,7 +965,11 @@ def set_material(ctx, study, parts, material, properties=None, orientation=None,
         mat = got
         row = {"part": pn, "material": gname}
         if properties:
-            row["applied"] = set_props(mat, properties)
+            try:
+                row["applied"] = set_props(mat, properties)
+            except OpError as e:
+                _add_note(e, "; %r is already assigned to %s" % (material, pn))
+                raise
         if orientation:
             row["orientation"] = _orient(ctx, mat, orientation)
         done.append(row)
@@ -1219,6 +1223,12 @@ def _cond_summary(s, c):
     return row
 
 
+def _add_note(err, note):
+    if isinstance(err, OpError):
+        err.message += note
+        err.args = (err.message,)
+
+
 def _drop_failed(s, name, replaced, err):
     """Remove a condition whose set-up failed, so a retry does not meet a half-configured one of that name."""
     note = "; the unfinished condition was removed"
@@ -1230,9 +1240,7 @@ def _drop_failed(s, name, replaced, err):
         note = "; the unfinished condition %r may still be in the study: check jmag_list_conditions" % name
     if replaced:
         note += " (the previous condition of that name had already been replaced)"
-    if isinstance(err, OpError):
-        err.message += note
-        err.args = (err.message,)
+    _add_note(err, note)
 
 
 @op()
@@ -1463,32 +1471,18 @@ def circuit_add(ctx, study, components=None, wires=None, model=None):
             raise OpError("wire %r must be [x1, y1, x2, y2]" % (w,), "endpoints are terminal points on the grid")
         for v in w:
             _grid(v, "wire %s" % (list(w),))
+    had_circuit = s.HasCircuit()
     c = _get_circuit(s)
-    added = []
-    for comp in components or []:
-        ctype = comp["type"]
-        name = comp.get("name") or ctype
-        if ctype == "Ground":
-            name = "Ground"  # JMAG ignores custom names for grounds
-            if "Ground" not in _comp_names(c):
-                c.CreateComponent("Ground", "Ground")
-        else:
-            if name in _comp_names(c):
-                raise OpError("component %r already exists" % name)
-            need(c.CreateComponent(ctype, name), "component %s (%s)" % (name, ctype))
-        inst = need(c.CreateInstance(name, int(comp["x"]), int(comp["y"])), "instance of %s" % name)
-        if comp.get("angle"):
-            inst.RotateTo(int(comp["angle"]))
-        cobj = c.GetComponent(name)
-        row = {"name": name, "type": ctype, "at": [int(comp["x"]), int(comp["y"])]}
-        if comp.get("properties"):
-            row["applied"] = set_props(cobj, comp["properties"])
-        if comp.get("function"):
-            cobj.SetFunction(_function(app, comp["function"]))
-        offs = TERMINALS.get(ctype)
-        if offs and not comp.get("angle"):
-            row["terminals"] = [[int(comp["x"]) + dx, int(comp["y"]) + dy] for dx, dy in offs]
-        added.append(row)
+    before = _comp_names(c)
+    # Grounds last: only their instances join a component that exists already and could not be taken back.
+    todo = sorted(enumerate(components or []), key=lambda ic: ic[1]["type"] == "Ground")
+    added = {}
+    try:
+        for i, comp in todo:
+            added[i] = _add_component(app, c, comp)
+    except Exception as e:
+        _drop_components(s, c, had_circuit, before, e)
+        raise
     wired = []
     for w in wires or []:
         wi = c.CreateWire(*[int(v) for v in w])
@@ -1496,7 +1490,58 @@ def circuit_add(ctx, study, components=None, wires=None, model=None):
     bad = [w for w in wired if not w["valid"]]
     if bad:
         raise OpError("some wires were rejected: %s" % bad, "wire endpoints must sit on grid points; see terminals")
-    return {"added": added, "wires": wired, "components": _comp_names(c)}
+    return {"added": [added[i] for i in sorted(added)], "wires": wired, "components": _comp_names(c)}
+
+
+def _drop_components(s, c, had_circuit, before, err):
+    """Take back what a refused circuit_add created: components of the names not in `before`, or the whole circuit when
+    the call created that too. Circuit.DeleteComponent / Study.DeleteCircuit as documented; the result is read back."""
+    left = made = None
+    try:
+        left = made = [n for n in _comp_names(c) if n not in before]
+        if not had_circuit:
+            s.DeleteCircuit()
+            if not s.HasCircuit():
+                left = []
+        if left:
+            for n in made:
+                c.DeleteComponent(n)
+            left = [n for n in _comp_names(c) if n in made]
+    except Exception:
+        pass  # `left` names what could not be shown to be gone
+    if left is None:
+        _add_note(err, "; components of this call may be in the circuit: check jmag_circuit_summary before a retry")
+    elif left:
+        _add_note(err, "; component(s) %s were created and are still in the circuit: set their properties with "
+                       "jmag_set_properties(kind='component'), do not add them again" % left)
+    elif made:
+        _add_note(err, "; the components this call had created were removed: correct the request and send it again")
+
+
+def _add_component(app, c, comp):
+    ctype = comp["type"]
+    name = comp.get("name") or ctype
+    if ctype == "Ground":
+        name = "Ground"  # JMAG ignores custom names for grounds
+        if "Ground" not in _comp_names(c):
+            c.CreateComponent("Ground", "Ground")
+    else:
+        if name in _comp_names(c):
+            raise OpError("component %r already exists" % name)
+        need(c.CreateComponent(ctype, name), "component %s (%s)" % (name, ctype))
+    inst = need(c.CreateInstance(name, int(comp["x"]), int(comp["y"])), "instance of %s" % name)
+    if comp.get("angle"):
+        inst.RotateTo(int(comp["angle"]))
+    cobj = c.GetComponent(name)
+    row = {"name": name, "type": ctype, "at": [int(comp["x"]), int(comp["y"])]}
+    if comp.get("properties"):
+        row["applied"] = set_props(cobj, comp["properties"])
+    if comp.get("function"):
+        cobj.SetFunction(_function(app, comp["function"]))
+    offs = TERMINALS.get(ctype)
+    if offs and not comp.get("angle"):
+        row["terminals"] = [[int(comp["x"]) + dx, int(comp["y"]) + dy] for dx, dy in offs]
+    return row
 
 
 def _check_quick(topology, coils, source):
@@ -1528,10 +1573,10 @@ def circuit_quick(ctx, study, topology, coils, source, probe=True, model=None):
     """
     s = ctx.study(study, model)
     app = ctx.need_app()
+    _check_quick(topology, coils, source)  # before the circuit exists: a refused call leaves nothing behind
     c = _get_circuit(s)
     if c.NumComponents() > 0:
         raise OpError("circuit already has components: %s" % _comp_names(c), "delete the study circuit or use circuit_add")
-    _check_quick(topology, coils, source)  # a failure half-way would leave a circuit this op then refuses
 
     def mk(ctype, name, x, y):
         if ctype == "Ground":
@@ -2630,9 +2675,13 @@ def create_loss_study(ctx, study, name, parts=None, frequency_hz=None, reference
     if cond is None:  # 23.0 creates 'untitled 1' (Ironloss) by itself; create one if a later version does not
         _check_type(ls, "Ironloss")
         cond = need(ls.CreateCondition("Ironloss", "IronLoss"), "Ironloss condition")
-    applied = set_props(cond, vals) if vals else {}
-    sel = select_parts(cond, m, parts) if parts else []
-    sp_applied = set_props(ls.GetStudyProperties(), study_properties) if study_properties else {}
+    try:
+        applied = set_props(cond, vals) if vals else {}
+        sel = select_parts(cond, m, parts) if parts else []
+        sp_applied = set_props(ls.GetStudyProperties(), study_properties) if study_properties else {}
+    except OpError as e:
+        _add_note(e, "; the new loss study %r stays, not fully set up: retry with replace=true" % name)
+        raise
     out = {"study": ls.GetName(), "type": ls.GetScriptTypeName(), "source_study": s.GetName(),
            "source_has_result": bool(s.HasResult()), "condition": _cond_summary(ls, cond), "applied": applied,
            "parts": sel, "study_properties_applied": sp_applied,
@@ -3079,9 +3128,11 @@ def _stamp(path):
 
 @op()
 def write_case_report(ctx, study, path, case=None, model=None):
-    """Study.WriteCaseReport(path): JMAG's case report (HTML/CSV by extension)."""
+    """Study.WriteCaseReport(path): JMAG's case report. HTML only (Designer manual, Displaying Case Reports)."""
     s = ctx.study(study, model)
     path = os.path.abspath(path)
+    if os.path.splitext(path)[1].lower() not in (".html", ".htm"):
+        raise OpError("path must end with .html", "JMAG writes case reports as HTML; tables: jmag_export_table")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     before = set(os.listdir(os.path.dirname(path)))
     old = _stamp(path)

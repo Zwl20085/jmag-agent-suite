@@ -8,10 +8,23 @@ from __future__ import annotations
 
 import difflib
 import math
+import os
 import time
 from typing import Any, Callable
 
 from . import experiments, fielddata, health, solver_monitor
+
+def same_file(a: str | None, b: str | None) -> bool:
+    """True when two paths name one file, however they are spelled (case, 8.3 name, junction, substituted drive)."""
+    if not a or not b:
+        return False
+    if os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b)):
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except OSError:                 # one of them does not exist
+        return False
+
 
 # =========================================================================== envelope
 
