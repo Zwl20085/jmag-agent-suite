@@ -23,6 +23,7 @@ from pathlib import Path
 from . import health
 from .config import JmagInstall
 from .dxf import c_core_inductor
+from .launcher import kill_launched, launch_detached
 from .worker_client import Worker
 
 N, I, R, F_HZ, STACK = 100, 5.0, 0.1, 50.0, 50.0
@@ -49,11 +50,11 @@ def run_self_test(install: JmagInstall, keep_open: bool = False, work_dir: str |
 
     w = Worker(install, "selftest")
     launched = False
+    pid = None
     try:
         w.start()
         geo = c_core_inductor(str(work / "ccore.dxf"))
         t = time.time()
-        from .launcher import launch_detached
         pid = launch_detached(install)["pid"]
         launched = True
         info = _ok(w.call("connect", 300, pid=pid, launch=False, visible=True), "attach JMAG")
@@ -127,14 +128,22 @@ def run_self_test(install: JmagInstall, keep_open: bool = False, work_dir: str |
             "contour_image": img["path"], "jmag": {"version": info.get("version")},
         }
     except Exception as e:  # report, don't raise: the agent needs the diagnostics
+        if not launched:  # launch_detached started a JMAG that never became usable
+            pid = getattr(e, "pid", None)
         result = {"ok": False, "error": str(e), "checks": checks, "timings": timings, "work_dir": str(work),
                   "worker_log": str(w.log_path)}
     finally:
-        if launched and not keep_open:
+        if pid and not keep_open:
+            quit_ok = False
             try:
-                w.call("quit_app", 60, save=False)
+                quit_ok = launched and bool(w.call("quit_app", 60, save=False).get("ok"))
             except Exception:
                 pass
+            if not quit_ok:  # our own test instance: without this a failed attach leaves it (and its licence) behind
+                try:
+                    kill_launched(pid)
+                except Exception:
+                    pass
         w.stop()
     result["total_s"] = round(time.time() - t_start, 1)
     return result
