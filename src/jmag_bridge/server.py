@@ -12,15 +12,19 @@ Exceptions: jmag_dialogs returns a list; image tools return [json envelope, Imag
 from __future__ import annotations
 
 import asyncio
+import functools
+import inspect
 import json
 import math
 import os
+import re
 import subprocess
+import sys
 import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 try:  # MCP Python SDK v2
     from mcp.server.mcpserver import Image, MCPServer as _Server
@@ -55,11 +59,83 @@ Set wait_seconds below your client's tool-call timeout; long tools state their m
 ok=true means the tool ran: physics passed only when result.passed is true; result.unverified lists missing checks.
 """
 
-mcp = _Server("jmag", instructions=INSTRUCTIONS)
-READ_ONLY = ToolAnnotations(readOnlyHint=True)
+#: {tool name: (parameter names, is an image tool)}, filled by tool().
+_TOOLS: dict[str, tuple[tuple[str, ...], bool]] = {}
+
+
+class _JmagServer(_Server):
+    async def call_tool(self, name: str, arguments: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
+        """The SDK (v1 and v2) ignores argument names a tool does not have; refuse them before anything runs."""
+        params, images = _TOOLS.get(name, ((), False))
+        refused = sup.unknown_arguments(name, params, arguments or {})
+        if refused is None:
+            return await super().call_tool(name, arguments, *args, **kwargs)
+        # The same conversion the SDK applies to what the tool itself returns.
+        return self._tool_manager.get_tool(name).fn_metadata.convert_result(with_image(refused) if images else refused)
+
+
+mcp = _JmagServer("jmag", instructions=INSTRUCTIONS)
+# Tool hints for clients. READ_ONLY: the JMAG project is not changed (some of these write files to the bridge's
+# outputs folder). DESTRUCTIVE: can lose work (results, unsaved changes, a running solve). Only jmag_star_repo
+# reaches outside this machine.
+READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
+WRITES = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
+SETTER = ToolAnnotations(readOnlyHint=False, idempotentHint=True, openWorldHint=False)
+DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
+OPEN_WORLD = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True)
+
+
+def tool(annotations: ToolAnnotations) -> Callable:
+    """Register an MCP tool behind a guard: an exception becomes the ok=false envelope with a hint. Without it the
+    SDK (v2) answers "Error executing tool <name>" and drops the exception text. NaN / Inf become null (they are
+    not valid JSON) and `seconds` is always present."""
+    def deco(fn: Callable) -> Callable:
+        images = fn.__annotations__.get("return") == "list"      # image tools: [json envelope, Image...]
+        _TOOLS[fn.__name__] = (tuple(inspect.signature(fn).parameters), images)
+
+        @functools.wraps(fn)
+        async def guarded(*args: Any, **kwargs: Any) -> Any:
+            t0 = time.time()
+            try:
+                out = await fn(*args, **kwargs)
+            except Exception as e:  # noqa: BLE001 - the tool boundary
+                env = wrap(ok=False, t0=t0, error=sup.exception_error(fn.__name__, e))
+                return with_image(env) if images else env
+            if isinstance(out, dict):
+                out = sup.json_safe(out)
+                if "ok" in out:
+                    out.setdefault("seconds", round(time.time() - t0, 3))
+            return out
+
+        return mcp.tool(annotations=annotations)(guarded)
+    return deco
 
 READ_ONLY_OPS = {"ping", "app_info", "list_parts", "get_properties", "get_equations", "find_materials", "list_conditions",
                  "circuit_summary", "calc_folder", "report", "list_results", "get_result", "study_facts"}
+
+
+#: Study whose jmag_run / jmag_run_cases is being set up (pre-check ... job registered); blocks a second start.
+_STARTING: list[str] = []
+#: Main-worker calls in flight {token: (op, start time)}, kept by the worker thread itself, so it stays right when the
+#: MCP client gave up on the tool call (its coroutine is cancelled, the JMAG call goes on).
+_INFLIGHT: dict[object, tuple[str, float]] = {}
+
+
+def _active_op() -> tuple[str, float] | None:
+    """(op, seconds) of the oldest call in the main worker, None when it is idle."""
+    rows = sorted(_INFLIGHT.copy().values(), key=lambda r: r[1])
+    return (rows[0][0], round(time.time() - rows[0][1], 1)) if rows else None
+
+
+def _busy() -> dict | None:
+    """Error envelope while a bridge-owned solve runs or is being started."""
+    if B.job and not B.job.get("done"):
+        return {"ok": False, "error": {"message": f"already running {B.job.get('study')}",
+                                       "hint": "poll jmag_run_status until it finished, or stop it with jmag_cancel_run"}}
+    if _STARTING:
+        return {"ok": False, "error": {"message": f"a run of {_STARTING[0]} is being started",
+                                       "hint": "poll jmag_run_status; start one solve at a time"}}
+    return None
 
 
 WORKER_HINT = "worker failed; call jmag_status, then jmag_connect again or jmag_doctor"
@@ -83,17 +159,30 @@ class Bridge:
         if self.job and not self.job.get("done") and op not in READ_ONLY_OPS:
             return {"ok": False, "error": {"message": f"a solve is running ({self.job['study']}); only read-only tools are allowed",
                                            "hint": "poll jmag_run_status or stop it with jmag_cancel_run"}}
+        if _STARTING and op not in READ_ONLY_OPS:
+            return {"ok": False, "error": {"message": f"a run of {_STARTING[0]} is being started; only read-only tools "
+                                                      "are allowed", "hint": "poll jmag_run_status"}}
         assert self.main is not None
+
+        def work() -> dict:     # bookkeeping in the thread: it also happens when the client gave up on the call
+            token = object()
+            _INFLIGHT[token] = (op, time.time())
+            try:
+                r = self.main.call(op, timeout, **args)
+            finally:
+                _INFLIGHT.pop(token, None)
+            if op not in READ_ONLY_OPS:
+                self._journal(op, args, r.get("ok"))
+            return r
+
         try:
-            resp = await asyncio.to_thread(self.main.call, op, timeout, **args)
+            resp = await asyncio.to_thread(work)
         except TimeoutError as e:
             dlg = await asyncio.to_thread(winui.dialogs)
             return {"ok": False, "error": {"message": str(e), "hint": "JMAG may be blocked by a modal dialog; worker was restarted, "
                                            "call jmag_connect again", "dialogs": dlg}}
         except WorkerError as e:
             return {"ok": False, "error": {"message": str(e), "hint": WORKER_HINT}}
-        if op not in READ_ONLY_OPS:
-            self._journal(op, args, resp.get("ok"))
         return resp
 
     def _journal(self, op: str, args: dict, ok: bool | None) -> None:
@@ -128,42 +217,115 @@ def envelope(resp: dict) -> dict:
 _PROJECT_OPS = {"project_new", "project_open", "connect", "quit_app"}
 
 
+#: exec_python code that can replace results, the project or the current case: earlier checks no longer apply.
+_EXEC_CHANGES_RESULTS = re.compile(r"\b(?:Run\w*|DeleteResult\w*|DeleteStudy|SetCurrentCase|Load|NewProject|SubmitJob)\s*\(")
+
+
+def _invalidate_checks(op: str, args: dict) -> None:
+    """Drop verification records that `op` makes stale."""
+    study, model = args.get("study"), args.get("model")
+    if op in ("run", "delete_study"):    # run: a solve in the main worker; runner solves invalidate in jmag_run*
+        VERIFY.invalidate(study, model)
+    elif op == "case_table_set" and any(args.get(k) is not None for k in ("current_case", "set_cases", "remove_cases")):
+        VERIFY.invalidate(study, model)  # the record describes the current case
+    elif op == "create_loss_study":
+        VERIFY.invalidate(args.get("name"), model)
+    elif op == "exec_python" and _EXEC_CHANGES_RESULTS.search(str(args.get("code") or "")):
+        VERIFY.clear()
+
+
 async def run_op(op: str, timeout: float = 600, **args: Any) -> dict:
-    if op == "run":   # a solve in the main worker (static inductance, loss study); runner solves invalidate in jmag_run*
-        VERIFY.invalidate(args.get("study"), args.get("model"))      # new results: earlier checks no longer apply
+    bad = sup.find_non_finite(args)
+    if bad:
+        return _bad_input(ValueError(f"{bad} is NaN or infinite"), "pass a finite number")
+    _invalidate_checks(op, args)
     env = envelope(await B.call(op, timeout, **{k: v for k, v in args.items() if v is not None}))
     if op in _PROJECT_OPS and env.get("ok"):
         VERIFY.clear()
+    if op == "get_result" and env.get("ok"):     # the worker sends NaN / Inf as text ('nan')
+        env["result"] = sup.numeric_columns(env["result"])
     return env
 
 
+def _abs(path: str) -> str:
+    """Absolute path. The worker runs in another folder than this server, so a relative path must be resolved here."""
+    if not str(path or "").strip():
+        raise ValueError("the path is empty")
+    return os.path.abspath(os.path.expanduser(str(path).strip()))
+
+
+IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".svg", ".pdf", ".eps")
+
+
 def out_path(kind: str, path: str | None, suffix: str = ".png") -> str:
+    """Output file: `path` (a folder gets a generated name; a missing extension is added), else a new file under the
+    bridge outputs. Another file type is refused, so a mistyped path cannot overwrite a project or a DXF."""
+    name = f"{kind}_{time.strftime('%Y%m%d-%H%M%S')}_{uuid.uuid4().hex[:4]}{suffix}"
     if path:
-        return str(Path(path).resolve())
+        p = Path(_abs(path))
+        if p.is_dir():
+            p = p / name
+        elif not p.suffix:
+            p = Path(f"{p}{suffix}")
+        allowed = IMAGE_SUFFIXES if suffix == ".png" else (suffix,)
+        if p.suffix.lower() not in allowed:
+            raise ValueError(f"output path {str(p)!r} must end with {' | '.join(allowed)}")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        return str(p)
     d = state_dir() / "outputs"
     d.mkdir(exist_ok=True)
-    return str(d / f"{kind}_{time.strftime('%Y%m%d-%H%M%S')}_{uuid.uuid4().hex[:4]}{suffix}")
+    return str(d / name)
 
 
 def with_image(env: dict, key: str = "path") -> list:
-    items: list = [json.dumps(env, indent=1, default=str)]
+    items: list = [json.dumps(sup.json_safe(env), indent=1, default=str)]
     p = (env.get("result") or {}).get(key)
-    if env.get("ok") and p and os.path.isfile(p):
-        items.append(Image(path=p))
+    if env.get("ok") and p and os.path.isfile(p) and str(p).lower().endswith(IMAGE_SUFFIXES[:5]):
+        items.append(Image(path=p))     # only types a model client can show; other formats stay on disk
     return items
+
+
+def _bad_wait(wait_seconds: float) -> dict | None:
+    if not math.isfinite(wait_seconds) or wait_seconds < 0:
+        return _bad_input(ValueError(f"wait_seconds must be a finite number >= 0, got {wait_seconds!r}"),
+                          "0 returns at once (then poll jmag_run_status); keep it below your client's tool timeout")
+    return None
+
+
+def _bad_frequency(f_e: float | None) -> dict | None:
+    if f_e is not None and (not math.isfinite(f_e) or f_e < 0):
+        return _bad_input(ValueError(f"electrical_frequency_hz must be a positive number, got {f_e!r}"),
+                          "f_e = poles/2 * rpm/60 [Hz], or omit it")
+    return None
+
+
+def _need_list(value: Any, name: str) -> dict | None:
+    """Error envelope for an empty list: JMAG would do nothing and the call would look successful."""
+    if value:
+        return None
+    return _bad_input(ValueError(f"{name} is empty"), f"pass at least one entry in {name}; jmag_list_parts shows the parts")
+
+
+def _note_mismatch(env: dict) -> dict:
+    """Copy the read-back mismatches of set_props into a top-level warnings list."""
+    applied = (env.get("result") or {}).get("applied") if env.get("ok") else None
+    bad = [k for k, v in (applied or {}).items() if isinstance(v, dict) and v.get("mismatch")]
+    if bad:
+        return {**env, "warnings": [f"JMAG kept another value for {bad}: treat as not set (see result.applied)"]}
+    return env
 
 
 # =========================================================================== session
 
-@mcp.tool()
+@tool(READ_ONLY)
 async def jmag_status() -> dict:
     """Installation, worker, JMAG connection and modal-dialog state. Call this first in every conversation.
     result: install, state_dir, running_instances (JMAG windows on this machine), remembered_jmag_pid, worker (ping),
     jmag (app_info, only when connected), dialogs (progress windows carry kind='progress'), job (current or last solve
     of this bridge), and for solves the bridge may not own (server restart, GUI run): solver_processes (ExecSolver/jam
-    pids), newest_monitor_age_s (seconds since the newest solver monitor file was written) and stalled (true when that
+    pids; unknown, not none, when solver_query_error is set), newest_monitor_age_s (seconds since the newest solver monitor file was written) and stalled (true when that
     age exceeds 600 s while a solver process exists: look at jmag_dialogs / jmag_screenshot, stop it only with
-    jmag_cancel_run). Blocks at most ~80 s.
+    jmag_cancel_run). worker.busy = {op, for_s} while a long call (import, mesh) still runs. Blocks at most ~80 s.
     No JMAG install found: ok=false, result.install null, hint = set JMAG_HOME (jmag_doctor diagnoses the install).
     """
     t0 = time.time()
@@ -177,9 +339,20 @@ async def jmag_status() -> dict:
     st["remembered_jmag_pid"] = load_state().get("jmag_pid")
     st["running_instances"] = await asyncio.to_thread(running_instances)
     if B.main and B.main.alive():
-        st["worker"] = envelope(await B.call("ping", 20))
-        if (st["worker"].get("result") or {}).get("connected"):
-            st["jmag"] = envelope(await B.call("app_info", 60))
+        busy = _active_op()
+        for _ in range(10):         # a short call finishes in between; a long one must not block the status
+            if not busy:
+                break
+            await asyncio.sleep(0.2)
+            busy = _active_op()
+        if busy:
+            st["worker"] = {"ok": True, "busy": {"op": busy[0], "for_s": busy[1]},
+                            "hint": "a JMAG call is still running (also when your client gave up on it): wait and call "
+                                    "jmag_status again, do not repeat the call; if it seems stuck, jmag_dialogs"}
+        else:
+            st["worker"] = envelope(await B.call("ping", 20))
+            if (st["worker"].get("result") or {}).get("connected"):
+                st["jmag"] = envelope(await B.call("app_info", 60))
     else:
         st["worker"] = "not started (jmag_connect starts it)"
     st["dialogs"] = await asyncio.to_thread(winui.dialogs)
@@ -196,10 +369,10 @@ async def _solver_status() -> dict:
         return await asyncio.to_thread(sup.solver_status, folder)
     except (OSError, ValueError) as e:  # the status must never fail because process listing failed
         return {"solver_processes": [], "newest_monitor_age_s": None, "stalled": False,
-                "solver_status_error": str(e)}
+                "solver_query_error": str(e)}
 
 
-@mcp.tool()
+@tool(WRITES)
 async def jmag_connect(pid: int | None = None, launch_new: bool = False, visible: bool = True) -> dict:
     """Connect to JMAG-Designer.
 
@@ -211,13 +384,16 @@ async def jmag_connect(pid: int | None = None, launch_new: bool = False, visible
     from .launcher import launch_detached, running_instances
     from .worker.ops import pid_alive  # pure-python helper, safe to import here
     B.need_install()
-    if pid and not pid_alive(pid):
-        return {"ok": False, "error": {"message": f"JMAG process {pid} is not running",
+    blocked = _busy()
+    if blocked:         # before launching: the connect op would be refused and leave a stray JMAG behind
+        return blocked
+    if pid and not await asyncio.to_thread(_is_designer, pid, pid_alive):
+        return {"ok": False, "error": {"message": f"JMAG process {pid} is not running (no designer.exe with that pid)",
                                        "hint": "jmag_status lists running instances; or launch_new=true"}}
     target = pid
     if not target and not launch_new:
         remembered = load_state().get("jmag_pid")
-        if remembered and pid_alive(remembered):
+        if remembered and await asyncio.to_thread(_is_designer, remembered, pid_alive):
             target = remembered
         else:
             others = await asyncio.to_thread(running_instances)
@@ -230,8 +406,10 @@ async def jmag_connect(pid: int | None = None, launch_new: bool = False, visible
     if launch_new:
         try:
             launched = await asyncio.to_thread(launch_detached, B.install)
-        except (RuntimeError, TimeoutError) as e:
-            return {"ok": False, "error": {"message": str(e)}, "dialogs": await asyncio.to_thread(winui.dialogs)}
+        except (RuntimeError, TimeoutError, OSError, subprocess.SubprocessError) as e:
+            return {"ok": False, "error": {"message": str(e), "hint": "answer the licence / start-up dialog if one is "
+                                           "listed, then jmag_connect(pid=<pid>) (jmag_status lists instances); else "
+                                           "jmag_doctor"}, "dialogs": await asyncio.to_thread(winui.dialogs)}
         target = launched["pid"]
     env = await run_op("connect", 300, pid=target, launch=False, visible=visible)
     if env["ok"]:
@@ -240,78 +418,124 @@ async def jmag_connect(pid: int | None = None, launch_new: bool = False, visible
     return env
 
 
-@mcp.tool()
+def _is_designer(pid: int, pid_alive: Callable[[int], bool]) -> bool:
+    """True when `pid` is a live designer.exe. Windows reuses pids, so a remembered one may be another program now;
+    attaching to it "works" and every later call returns nothing."""
+    from .launcher import running_instances
+    if not pid_alive(pid):
+        return False
+    try:
+        rows = running_instances()
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        return True                     # the process list is not available: the live pid is all there is
+    return any(r.get("pid") == pid for r in rows) if os.name == "nt" else True
+
+
+def _connected_pid() -> int | None:
+    """pid of the JMAG instance this bridge is connected to (or used last), None when it no longer runs."""
+    from .worker.ops import pid_alive
+    pid = load_state().get("jmag_pid")
+    return pid if pid and _is_designer(pid, pid_alive) else None
+
+
+@tool(DESTRUCTIVE)
 async def jmag_quit(save: bool = False) -> dict:
     """Close the connected JMAG-Designer. save=False (default) discards unsaved changes: call jmag_save_project first if the
     project matters. Refused while a solve runs (use jmag_cancel_run). Forgets the remembered pid, so the next session
-    starts with jmag_connect. Blocks up to 120 s.
+    starts with jmag_connect. Blocks up to 600 s with save=true (a large project with results can take minutes to
+    save), else a few seconds.
     """
-    env = await run_op("quit_app", 120, save=save)
+    env = await run_op("quit_app", 600, save=save)
     if env["ok"]:
         save_state(jmag_pid=None)
     return env
 
 
-@mcp.tool()
-async def jmag_dialogs(click: str | None = None, title_filter: str | None = None) -> list | dict:
+@tool(DESTRUCTIVE)
+async def jmag_dialogs(click: str | None = None, title_filter: str | None = None, pid: int | None = None) -> list | dict:
     """List the dialogs JMAG shows (title, text, buttons, kind) or press one button. JMAG blocks on dialogs
     ('save project before creating geometry', licence prompts): when a call hangs or times out, look here first.
     click='<button label>' presses it; pass title_filter (a regex on the title) so exactly the dialog you inspected is
     targeted. Progress windows (kind='progress', the 'Run Analysis' window of a solve) are listed but must be left
-    alone: NEVER click Cancel or Abort there; stop a solve only with jmag_cancel_run (it answers JMAG's prompt in the
+    alone: Cancel / Abort is refused there; stop a solve only with jmag_cancel_run (it answers JMAG's prompt in the
     verified order). For an unknown dialog prefer Cancel/No, or ask the user.
+    pid: the JMAG instance to look at (its Geometry Editor included). Default: the connected instance while it runs,
+    else every JMAG process; pid=0 = every JMAG process (e.g. the licence dialog of one that is still starting).
     Returns a list (not the usual envelope).
     """
+    if pid is None:
+        pid = await asyncio.to_thread(_connected_pid)
+    only = {"pid": pid} if pid else {}
     if click:
-        return await asyncio.to_thread(winui.click, click, title_filter or "")
-    return await asyncio.to_thread(winui.dialogs, title_filter or "")
+        if click.replace("&", "").strip().lower() in ("cancel", "abort"):
+            rows = await asyncio.to_thread(winui.dialogs, title_filter or "", **only)
+            if any(d.get("kind") == "progress" for d in rows):
+                return wrap(ok=False, error={
+                    "message": f"refused: {click!r} would hit the progress window of a running solve",
+                    "hint": "stop the solve with jmag_cancel_run; for another dialog pass a title_filter that matches "
+                            "only that dialog"})
+        return await asyncio.to_thread(winui.click, click, title_filter or "", **only)
+    return await asyncio.to_thread(winui.dialogs, title_filter or "", **only)
 
 
-@mcp.tool()
+@tool(WRITES)
 async def jmag_screenshot(out_dir: str | None = None) -> list:
     """Capture every JMAG window (main window, Geometry Editor, dialogs) as PNG, even when hidden behind others.
     out_dir: folder for the files (default: a folder under the bridge outputs). Returns the list of window rows (with
     the PNG path) plus up to 4 images. Use it when a call hangs or a result looks odd. Changes nothing in JMAG and
     needs no connection.
     """
-    d = out_dir or str(state_dir() / "outputs" / f"screens_{time.strftime('%H%M%S')}")
+    d = _abs(out_dir) if out_dir else str(state_dir() / "outputs" / f"screens_{time.strftime('%H%M%S')}")
     rows = await asyncio.to_thread(winui.screenshots, d)
     items: list = [json.dumps(rows, indent=1)]
-    for r in rows[:4]:
+    for r in [r for r in rows if r.get("path") and os.path.isfile(r["path"])][:4]:   # a timeout gives an error row
         items.append(Image(path=r["path"]))
     return items
 
 
 # =========================================================================== project
 
-@mcp.tool()
+@tool(DESTRUCTIVE)
 async def jmag_new_project(path: str, overwrite: bool = False) -> dict:
     """Create a new project and save it at `path` (*.jproj, absolute path recommended). A saved project is required before
     any DXF import: the Geometry Editor blocks forever on a modal dialog otherwise. overwrite=False refuses to replace an
     existing file. Example: jmag_new_project("D:/work/spm12s10p.jproj"). Blocks up to 120 s.
     """
-    return await run_op("project_new", 120, path=path, overwrite=overwrite)
+    return await run_op("project_new", 120, path=_abs(path), overwrite=overwrite)
 
 
-@mcp.tool()
+@tool(DESTRUCTIVE)
 async def jmag_open_project(path: str) -> dict:
     """Open an existing *.jproj; it becomes the current project. Work on a COPY of a valuable project: later calls
     modify it and jmag_save_project overwrites it. Follow with jmag_inventory to see models, studies, conditions and
     results before changing anything. Blocks up to 600 s for large projects.
     """
-    return await run_op("project_open", 600, path=path)
+    return await run_op("project_open", 600, path=_abs(path))
 
 
-@mcp.tool()
-async def jmag_save_project(path: str | None = None) -> dict:
-    """Save the current project; with `path` it is Save As and the open project becomes that file. Save before risky
+@tool(DESTRUCTIVE)
+async def jmag_save_project(path: str | None = None, overwrite: bool = False) -> dict:
+    """Save the current project; with `path` (*.jproj) it is Save As and the open project becomes that file; another
+    existing project there is refused unless overwrite=true. Save before risky
     steps: the first mesh/run of a new setup, and jmag_export_table field kinds (a field-export sequence crashed
     Designer 23.0 once). Blocks up to 600 s.
     """
-    return await run_op("project_save", 600, path=path)
+    if path is None:
+        return await run_op("project_save", 600)
+    target = _abs(path)
+    if not target.lower().endswith(".jproj"):
+        return _bad_input(ValueError(f"path {target!r} must end with .jproj"), "e.g. D:/work/motor_v2.jproj")
+    if os.path.exists(target) and not overwrite:
+        info = await run_op("app_info", 60)
+        if not info["ok"]:
+            return info
+        if os.path.normcase(os.path.abspath(info["result"].get("project_path") or ".")) != os.path.normcase(target):
+            return _bad_input(ValueError(f"{target} already exists and is not the open project"),
+                              "choose another path, or pass overwrite=true to replace that project")
+    return await run_op("project_save", 600, path=target)
 
 
-@mcp.tool()
+@tool(READ_ONLY)
 async def jmag_summary() -> dict:
     """Cheap project overview from JMAG: jmag_pid, version, project path/name, running_process, models (name, dimension
     2|3, part count) and studies (name, type, has_result). Use jmag_inventory for conditions, calc folders and result
@@ -322,17 +546,17 @@ async def jmag_summary() -> dict:
 
 # =========================================================================== geometry
 
-@mcp.tool()
+@tool(WRITES)
 async def jmag_import_dxf(path: str, model_name: str | None = None) -> dict:
     """Import 2D geometry (DXF/SAT drawn by an external script): every closed loop becomes a region/part.
 
     Returns parts with area and centroid; rename them next (jmag_rename_parts). The project must be saved first.
     Lengths are interpreted in the model unit (mm by default).
     """
-    return await run_op("import_dxf", 600, path=path, model_name=model_name)
+    return await run_op("import_dxf", 600, path=_abs(path), model_name=model_name)
 
 
-@mcp.tool(annotations=READ_ONLY)
+@tool(READ_ONLY)
 async def jmag_dxf_inspect(path: str) -> dict:
     """Read a 2D DXF (user-supplied or generated) BEFORE jmag_import_dxf: the closed regions JMAG's import will
     create, with area [mm^2], centroid, a point strictly inside each (use it for jmag_rename_parts), radii
@@ -347,7 +571,8 @@ async def jmag_dxf_inspect(path: str) -> dict:
     Entities read: LINE, ARC, CIRCLE, LWPOLYLINE, POLYLINE (bulges = arcs). Edges ending on another edge are split
     there; edges crossing without an end point, SPLINE/ELLIPSE/blocks are not handled (result.warnings says so,
     open ends are counted). OCS extrusion (0,0,-1) (mirrored entities) is honoured, other non-Z extrusions are
-    skipped. result.units from $INSUNITS (mm | in | unknown, with a warning: JMAG reads the numbers in the model
+    skipped. result.diagnostics.crossings lists the points where edges cross without a shared vertex (the
+    regions there are not reliable). result.units from $INSUNITS (mm | in | unknown, with a warning: JMAG reads the numbers in the model
     unit). Areas in drawing units^2 from 1-degree arc sampling (about 0.005 % low on arcs).
     """
     from . import dxf as dxf_mod
@@ -363,7 +588,7 @@ async def jmag_dxf_inspect(path: str) -> dict:
     return wrap(res, t0=t0)
 
 
-@mcp.tool()
+@tool(WRITES)
 async def jmag_import_cad(path: str, model_name: str | None = None, healing: bool = True, remove_sheet: bool = True,
                           unit: str = "mm") -> dict:
     """Import 3D CAD (STEP/IGES/Parasolid/SAT) as a 3D model; needs a saved project. unit: length unit of the file
@@ -376,11 +601,11 @@ async def jmag_import_cad(path: str, model_name: str | None = None, healing: boo
     mode (unlike jmag_run): if your client's tool timeout is shorter, the call is cut off client-side while JMAG
     keeps importing - then poll jmag_status / jmag_list_parts instead of re-importing.
     """
-    return await run_op("import_cad", 1800, path=path, model_name=model_name, healing=healing,
+    return await run_op("import_cad", 1800, path=_abs(path), model_name=model_name, healing=healing,
                         remove_sheet=remove_sheet, unit=unit)
 
 
-@mcp.tool()
+@tool(READ_ONLY)
 async def jmag_list_parts(model: str | None = None) -> dict:
     """Parts of a model: id, name, centroid [x, y, z]; 2D also area and inside_point [x, y] (a point inside the part,
     unlike the centroid of C/L shapes), 3D volume. Coordinates in the model length unit (mm unless imported otherwise).
@@ -390,23 +615,29 @@ async def jmag_list_parts(model: str | None = None) -> dict:
     return await run_op("list_parts", 60, model=model)
 
 
-@mcp.tool()
+@tool(SETTER)
 async def jmag_rename_parts(renames: list[dict], model: str | None = None) -> dict:
     """Rename parts. renames=[{"part": <name | id | [x, y] point inside the part>, "name": "StatorCore"}, ...].
 
     Points are robust after import (names like '0/Region.3' are meaningless); use a point you know lies inside the part.
     """
+    bad = _need_list(renames, "renames")
+    if bad:
+        return bad
     return await run_op("rename_parts", 120, renames=renames, model=model)
 
 
-@mcp.tool()
+@tool(SETTER)
 async def jmag_suppress_parts(parts: list, suppress: bool = True, study: str | None = None, model: str | None = None) -> dict:
     """Suppress parts so JMAG treats them as absent (its automatic air region fills the space), e.g. an air-gap ring
     that the DXF closed into a region, construction helpers, or parts not needed in one study. study=None: model-wide."""
+    bad = _need_list(parts, "parts")
+    if bad:
+        return bad
     return await run_op("suppress_parts", 120, parts=parts, suppress=suppress, study=study, model=model)
 
 
-@mcp.tool()
+@tool(WRITES)
 async def jmag_model_image(path: str | None = None, show_mesh: bool = False) -> list:
     """Render the current model to a PNG and return it as an image: geometry, or the mesh with show_mesh=true (run
     jmag_mesh first). path: output file (default: under the bridge outputs). Returns result.path.
@@ -418,7 +649,7 @@ async def jmag_model_image(path: str | None = None, show_mesh: bool = False) -> 
 
 # =========================================================================== study & properties
 
-@mcp.tool()
+@tool(WRITES)
 async def jmag_create_study(study_type: str, name: str, model: str | None = None) -> dict:
     """Create a study. 2D: Static2D, Transient2D, Frequency2D (also AX variants); 3D: Static, Transient, Frequency.
 
@@ -428,7 +659,7 @@ async def jmag_create_study(study_type: str, name: str, model: str | None = None
     return await run_op("create_study", 120, study_type=study_type, name=name, model=model)
 
 
-@mcp.tool()
+@tool(WRITES)
 async def jmag_duplicate_study(study: str, new_name: str, model: str | None = None) -> dict:
     """Copy a study with every setting (conditions, circuit, mesh, step control) but no results. Use it for variants
     (mesh refinement, another operating point) so the base study stays clean. new_name must be new: an existing name is
@@ -437,7 +668,7 @@ async def jmag_duplicate_study(study: str, new_name: str, model: str | None = No
     return await run_op("duplicate_study", 300, study=study, new_name=new_name, model=model)
 
 
-@mcp.tool()
+@tool(DESTRUCTIVE)
 async def jmag_delete_study(study: str, model: str | None = None) -> dict:
     """Delete a study and its results; there is no undo. Refused while a solve runs. Duplicate first
     (jmag_duplicate_study) if you may want it back. Returns result.deleted. Blocks up to 120 s.
@@ -445,7 +676,7 @@ async def jmag_delete_study(study: str, model: str | None = None) -> dict:
     return await run_op("delete_study", 120, study=study, model=model)
 
 
-@mcp.tool()
+@tool(READ_ONLY)
 async def jmag_get_properties(study: str, kind: str = "study", name: str | None = None, index: int | None = None,
                               names: list[str] | None = None, with_help: bool = False, model: str | None = None) -> dict:
     """List property names, types and values of a settable object.
@@ -458,7 +689,7 @@ async def jmag_get_properties(study: str, kind: str = "study", name: str | None 
                         names=names, with_help=with_help)
 
 
-@mcp.tool()
+@tool(SETTER)
 async def jmag_set_properties(study: str, values: dict, kind: str = "study", name: str | None = None,
                               index: int | None = None, strict: bool = True, model: str | None = None) -> dict:
     """Set properties on a study, step, mesh, condition, sub-condition, circuit component or material, with read-back.
@@ -471,11 +702,13 @@ async def jmag_set_properties(study: str, values: dict, kind: str = "study", nam
     multi-core -> {'UseMultiCPU': 1, 'MultiCPU': 8}; nonlinear -> {'NonlinearMaxIteration': 50}.
     """
     target = {"study": study, "kind": kind, "name": name, "index": index, "model": model}
-    return await run_op("set_properties", 120, target={k: v for k, v in target.items() if v is not None},
-                        values=values, strict=strict)
+    if not values:
+        return _bad_input(ValueError("values is empty"), "e.g. values={'ModelThickness': 50}; jmag_get_properties lists names")
+    return _note_mismatch(await run_op("set_properties", 120, target={k: v for k, v in target.items() if v is not None},
+                                       values=values, strict=strict))
 
 
-@mcp.tool()
+@tool(SETTER)
 async def jmag_set_step(study: str, steps: int | None = None, time_step: float | None = None, end_time: float | None = None,
                         step_type: int | None = None, model: str | None = None) -> dict:
     """Transient step control. steps + time_step [s] -> StepType 0; steps + end_time [s] without time_step -> StepType 1
@@ -485,11 +718,17 @@ async def jmag_set_step(study: str, steps: int | None = None, time_step: float |
     kind='step_plan' gives the arguments). Returns applied and the read-back StepType, Step, TimeStep, EndPoint,
     StepDivision. JMAG may rewrite step control for motion: use the returned time axis of the results.
     """
+    if all(v is None for v in (steps, time_step, end_time, step_type)):
+        return _bad_input(ValueError("nothing to set"), "pass steps + time_step [s], or steps + end_time [s]")
+    for label, v in (("steps", steps), ("time_step", time_step), ("end_time", end_time)):
+        if v is not None and v <= 0:
+            return _bad_input(ValueError(f"{label} must be > 0, got {v!r}"),
+                              "steps = number of time points, time_step / end_time in s (jmag_estimate kind='step_plan')")
     return await run_op("set_step", 120, study=study, steps=steps, time_step=time_step, end_time=end_time,
                         step_type=step_type, model=model)
 
 
-@mcp.tool()
+@tool(SETTER)
 async def jmag_set_equations(study: str, equations: dict, descriptions: dict | None = None, model: str | None = None) -> dict:
     """Define study equations (named parameters): {"speed": 3000, "freq": "speed/60*poles/2"}. Values are numbers or
     expression strings over other equation names. Use a name afterwards as a property value, e.g.
@@ -500,7 +739,7 @@ async def jmag_set_equations(study: str, equations: dict, descriptions: dict | N
     return await run_op("set_equations", 120, study=study, equations=equations, descriptions=descriptions, model=model)
 
 
-@mcp.tool()
+@tool(READ_ONLY)
 async def jmag_get_equations(study: str, model: str | None = None) -> dict:
     """List a study's equations: name, type, expression, evaluated value and description, plus the design-table
     parameter names. Blocks up to 60 s. Use it to confirm that names set with jmag_set_equations evaluate as intended.
@@ -510,7 +749,7 @@ async def jmag_get_equations(study: str, model: str | None = None) -> dict:
 
 # =========================================================================== materials
 
-@mcp.tool()
+@tool(READ_ONLY)
 async def jmag_find_materials(query: str = "", limit: int = 40) -> dict:
     """Search JMAG's material library by name fragment, e.g. '35JN', 'N42', 'Copper', 'Air', 'SUS' (case-insensitive;
     fuzzy matches when nothing contains the text). Returns count, materials (up to `limit`, default 40) and
@@ -520,7 +759,7 @@ async def jmag_find_materials(query: str = "", limit: int = 40) -> dict:
     return await run_op("find_materials", 180, query=query, limit=limit)
 
 
-@mcp.tool()
+@tool(WRITES)
 async def jmag_create_material(name: str, bh: list | None = None, density: float | None = None,
                                conductivity: float | None = None, loss: dict | None = None, overwrite: bool = False,
                                kind: str = "steel", br: float | None = None, mu_r: float | None = None,
@@ -583,7 +822,7 @@ async def jmag_create_material(name: str, bh: list | None = None, density: float
     return out
 
 
-@mcp.tool()
+@tool(SETTER)
 async def jmag_set_material(study: str, parts: list, material: str, properties: dict | None = None,
                             orientation: dict | None = None, model: str | None = None) -> dict:
     """Assign a library material to parts (names, ids or [x, y] points), verified by read-back.
@@ -593,13 +832,16 @@ async def jmag_set_material(study: str, parts: list, material: str, properties: 
     the valid patterns. Verify the magnetisation afterwards with a contour image (jmag_field_plot or
     jmag_contour_image).
     """
+    bad = _need_list(parts, "parts")
+    if bad:
+        return bad
     return await run_op("set_material", 300, study=study, parts=parts, material=material, properties=properties,
                         orientation=orientation, model=model)
 
 
 # =========================================================================== conditions
 
-@mcp.tool()
+@tool(WRITES)
 async def jmag_add_current(study: str, name: str, parts: list, turns: float, current: float, direction: str = "up",
                            replace: bool = False, model: str | None = None) -> dict:
     """Coil excitation for STATIC studies ('Current' condition): `turns` [-] and `current` [A, DC] give ampere-turns =
@@ -608,11 +850,16 @@ async def jmag_add_current(study: str, name: str, parts: list, turns: float, cur
     jmag_circuit_quick + jmag_add_fem_coil. 3D Current conditions need face selection (jmag-simulation
     references/static-3d-basics.md). replace=True overwrites a condition of that name.
     """
+    bad = _need_list(parts, "parts")
+    if bad:
+        return bad
+    if turns == 0:
+        return _bad_input(ValueError("turns is 0: no ampere-turns"), "turns = conductors of this coil side, e.g. 24")
     return await run_op("add_current", 120, study=study, name=name, parts=parts, turns=turns, current=current,
                         direction=direction, replace=replace, model=model)
 
 
-@mcp.tool()
+@tool(WRITES)
 async def jmag_add_fem_coil(study: str, name: str, component: str, sides: list[dict], turns: float | None = None,
                             resistance: float | None = None, replace: bool = False, model: str | None = None) -> dict:
     """FEM Coil condition linked to a circuit Coil component (Transient/Frequency studies).
@@ -624,7 +871,7 @@ async def jmag_add_fem_coil(study: str, name: str, component: str, sides: list[d
                         resistance=resistance, replace=replace, model=model)
 
 
-@mcp.tool()
+@tool(WRITES)
 async def jmag_add_fem_conductor(study: str, name: str, component: str, conductors: list[dict], replace: bool = False,
                                  model: str | None = None) -> dict:
     """FEM Conductor (solid bars with eddy currents, e.g. cage bars, hairpins) linked to a circuit FEMConductor component.
@@ -635,7 +882,7 @@ async def jmag_add_fem_conductor(study: str, name: str, component: str, conducto
                         replace=replace, model=model)
 
 
-@mcp.tool()
+@tool(WRITES)
 async def jmag_add_condition(study: str, condition_type: str, name: str, parts: list | None = None,
                              properties: dict | None = None, replace: bool = False, model: str | None = None) -> dict:
     """Any other condition: RotationMotion, Torque, Force, RotationPeriodicBoundary, SymmetryBoundary, EddyCurrent,
@@ -646,11 +893,11 @@ async def jmag_add_condition(study: str, condition_type: str, name: str, parts: 
     result.parts. replace=True overwrites a same-named condition; otherwise a name clash is an error.
     Examples: RotationMotion {"AngularVelocity": 3000} on the rotor parts; Torque on the rotor parts.
     """
-    return await run_op("add_condition", 120, study=study, condition_type=condition_type, name=name, parts=parts,
-                        properties=properties, replace=replace, model=model)
+    return _note_mismatch(await run_op("add_condition", 120, study=study, condition_type=condition_type, name=name,
+                                       parts=parts, properties=properties, replace=replace, model=model))
 
 
-@mcp.tool()
+@tool(READ_ONLY)
 async def jmag_list_conditions(study: str, model: str | None = None) -> dict:
     """Conditions of a study: name, type, assigned part ids, circuit link, sub-conditions and property values, plus the
     condition types the study accepts. Blocks up to 60 s. Use it to verify what a build step really created and to find
@@ -659,7 +906,7 @@ async def jmag_list_conditions(study: str, model: str | None = None) -> dict:
     return await run_op("list_conditions", 60, study=study, model=model)
 
 
-@mcp.tool()
+@tool(DESTRUCTIVE)
 async def jmag_delete_condition(study: str, name: str, model: str | None = None) -> dict:
     """Delete one condition by name (an unknown name is an error listing the existing ones). Refused while a solve
     runs. Deleting a FEM coil condition does not remove its circuit Coil component (unverified; check with
@@ -670,7 +917,7 @@ async def jmag_delete_condition(study: str, name: str, model: str | None = None)
 
 # =========================================================================== circuit
 
-@mcp.tool()
+@tool(WRITES)
 async def jmag_circuit_quick(study: str, topology: str, coils: list[dict], source: dict, probe: bool = True,
                              model: str | None = None) -> dict:
     """Build a standard, correctly wired circuit in a Transient/Frequency study whose circuit is EMPTY.
@@ -688,7 +935,7 @@ async def jmag_circuit_quick(study: str, topology: str, coils: list[dict], sourc
                         model=model)
 
 
-@mcp.tool()
+@tool(WRITES)
 async def jmag_circuit_add(study: str, components: list[dict] | None = None, wires: list[list[int]] | None = None,
                            model: str | None = None) -> dict:
     """Free-form circuit editing on JMAG's integer grid.
@@ -702,7 +949,7 @@ async def jmag_circuit_add(study: str, components: list[dict] | None = None, wir
     return await run_op("circuit_add", 120, study=study, components=components, wires=wires, model=model)
 
 
-@mcp.tool()
+@tool(READ_ONLY)
 async def jmag_circuit_summary(study: str, model: str | None = None) -> dict:
     """Circuit of a Transient/Frequency study: components (name, type, properties), wire count and the
     terminal-offset table used by jmag_circuit_add; {has_circuit: false} when the study has none (Static studies never
@@ -711,7 +958,7 @@ async def jmag_circuit_summary(study: str, model: str | None = None) -> dict:
     return await run_op("circuit_summary", 60, study=study, model=model)
 
 
-@mcp.tool()
+@tool(WRITES)
 async def jmag_circuit_image(study: str, path: str | None = None, model: str | None = None) -> list:
     """Render the study circuit to a PNG for a visual wiring check; do it after every jmag_circuit_quick or
     jmag_circuit_add. path: output file (default: under the bridge outputs). Returns result.path and the image.
@@ -722,7 +969,7 @@ async def jmag_circuit_image(study: str, path: str | None = None, model: str | N
 
 # =========================================================================== mesh
 
-@mcp.tool()
+@tool(WRITES)
 async def jmag_mesh(study: str, model: str | None = None) -> dict:
     """Generate the mesh now and report element and vertex counts; fails loudly on bad geometry. Does not run the solver.
     Refused while a solve runs. Look at it with jmag_model_image(show_mesh=true); refine locally with jmag_mesh_size.
@@ -734,12 +981,17 @@ async def jmag_mesh(study: str, model: str | None = None) -> dict:
     return await run_op("mesh", 3600, study=study, model=model)
 
 
-@mcp.tool()
+@tool(WRITES)
 async def jmag_mesh_size(study: str, parts: list, size: float, name: str | None = None, model: str | None = None) -> dict:
     """Local mesh size on parts: `size` is a length in the MODEL unit (mm), e.g. 0.3 for an air-gap band. Creates a mesh
     size condition named `name` (default 'size_<parts>'). Use it on the air gap, magnets and thin bridges, then judge
     the effect with a mesh-convergence comparison (jmag_compare of a refined copy), not one run. Blocks up to 120 s.
     """
+    bad = _need_list(parts, "parts")
+    if bad:
+        return bad
+    if size <= 0:
+        return _bad_input(ValueError(f"size must be > 0, got {size!r}"), "a length in the model unit (mm), e.g. 0.3")
     return await run_op("mesh_size", 120, study=study, parts=parts, size=size, name=name, model=model)
 
 
@@ -752,12 +1004,29 @@ async def _facts(study: str, model: str | None) -> dict:
 async def _post(study: str, model: str | None, electrical_frequency_hz: float | None, run_env: dict | None = None,
                 record: bool = True) -> dict:
     """Post-run health check. record=True marks the study's post-check as done in VERIFY (jmag_check post and a
-    finished jmag_run_status show the verdict to the caller; jmag_make_report does not count)."""
+    finished jmag_run_status show the verdict to the caller; jmag_make_report does not count).
+
+    A read that fails is a finding, never a silent PASS: CHECK_NOT_RUN (error; the check is then not recorded) or
+    CHECK_PARTIAL (warning). "_failed" holds the error envelope when the solver report itself could not be read."""
     rep = await run_op("report", 120, study=study, model=model)
     info = dict(rep.get("result") or {})
+    gaps: list[dict] = []
+
+    def gap(level: str, what: str, env: dict | None = None) -> None:
+        why = ((env or {}).get("error") or {}).get("message")
+        gaps.append({"level": level, "code": "CHECK_NOT_RUN" if level == "error" else "CHECK_PARTIAL",
+                     "message": what + (f": {why}" if why else ""),
+                     "fix": "jmag_status (reconnect with jmag_connect if needed), then jmag_check(stage='post')"})
+
+    if not rep.get("ok"):
+        gap("error", "the solver report could not be read, so the results were not checked", rep)
     if run_env and run_env.get("result"):
         info.update({k: v for k, v in run_env["result"].items() if k in ("errors", "warnings", "has_result")})
-    facts = (await _facts(study, model)).get("result") or {}
+    facts_env = await _facts(study, model)
+    facts = facts_env.get("result") or {}
+    if rep.get("ok") and not facts_env.get("ok"):
+        gap("warning", "the study setup could not be read: step-count, steady-state and torque checks were skipped",
+            facts_env)
     derived = None
     if electrical_frequency_hz is None and str(facts.get("type", "")).startswith("Transient"):
         derived = health.derive_electrical_frequency(facts)
@@ -776,28 +1045,58 @@ async def _post(study: str, model: str | None, electrical_frequency_hz: float | 
     tables: dict = {}
     if info.get("has_result"):
         lr = await run_op("list_results", 120, study=study, model=model)
+        if rep.get("ok") and not lr.get("ok"):
+            gap("error", "the result tables could not be listed, so no value was checked", lr)
+        unread: list[str] = []
         for t in (lr.get("result") or {}).get("tables", []):
             r = await run_op("get_result", 300, study=study, table=t["index"], model=model)
             if r["ok"]:
                 tables[t["title"]] = r["result"]
+            else:
+                unread.append(t["title"])
+        if unread:
+            gap("warning", f"result table(s) {unread} could not be read and were not checked")
     findings = health.postflight(info, conv, tables, electrical_frequency_hz, (facts.get("step") or {}).get("Step"),
                                  has_torque_condition=torque_cond, steps_done=steps_done)
+    if not rep.get("ok") and not info.get("has_result"):     # unknown, not "the study has no results"
+        findings = [f for f in findings if f["code"] != "NO_RESULT"]
+    findings = gaps + findings
+    if _was_cancelled(study, model) and "RUN_INTERRUPTED" not in {f["code"] for f in findings}:
+        findings.insert(0, {"level": "error", "code": "RUN_INTERRUPTED",
+                            "message": "the solve was stopped with jmag_cancel_run: only the steps before it exist",
+                            "fix": "jmag_run it again before using any number"})
     if derived:
         findings.append({"level": "info", "code": "FE_DERIVED",
                          "message": f"electrical frequency {derived['hz']:.6g} Hz taken from {derived['source']}",
                          "fix": "pass electrical_frequency_hz explicitly if this is not the electrical frequency"})
-    summary = {title: {col: _round(health.waveform_stats(v)) for col, v in tb["columns"].items()}
+    summary = {title: {col: sup.column_stats(v) for col, v in tb["columns"].items()}
                for title, tb in tables.items()}
     verdict = health.summarize(findings)
-    if record and info.get("has_result"):
+    if record and info.get("has_result") and not any(g["level"] == "error" for g in gaps):
         VERIFY.mark_post(study, model, verdict["verdict"])
     return {"health": verdict, "convergence": conv, "result_summary": summary,
-            "calc_folder": info.get("calc_folder")}
+            "calc_folder": info.get("calc_folder"), **({} if rep.get("ok") else {"_failed": rep})}
+
+
+def _was_cancelled(study: str, model: str | None) -> bool:
+    """True when the last bridge run of this study was stopped by jmag_cancel_run. JMAG keeps the partial results and
+    reports them like finished ones; its interruption message is not a safe sign (another GUI language)."""
+    job = B.job or {}
+    return (bool(job.get("cancel_requested")) and job.get("kind") != "cases" and job.get("study") == study
+            and (model is None or job.get("model") in (None, model)))
+
+
+def _solving(study: str) -> dict | None:
+    """Error envelope when `study` is the one being solved: there are no final results to judge yet."""
+    if B.job and not B.job.get("done") and B.job.get("study") == study:
+        return {"ok": False, "error": {"message": f"study {study!r} is still being solved: nothing to check yet",
+                                       "hint": "poll jmag_run_status until state is finished, then call this again"}}
+    return None
 
 
 
 
-@mcp.tool()
+@tool(READ_ONLY)
 async def jmag_check(study: str, stage: str = "pre", electrical_frequency_hz: float | None = None,
                      model: str | None = None) -> dict:
     """Engineering health check.
@@ -814,6 +1113,9 @@ async def jmag_check(study: str, stage: str = "pre", electrical_frequency_hz: fl
     the top level as before.)
     """
     t0 = time.time()
+    bad = _bad_frequency(electrical_frequency_hz)
+    if bad:
+        return bad
     if stage == "pre":
         f = await _facts(study, model)
         if not f["ok"]:
@@ -823,36 +1125,88 @@ async def jmag_check(study: str, stage: str = "pre", electrical_frequency_hz: fl
                 "seconds": round(time.time() - t0, 3)}
     if stage != "post":
         return wrap(ok=False, t0=t0, error={"message": f"unknown stage {stage!r}", "hint": "stage='pre' or 'post'"})
+    solving = _solving(study)
+    if solving:
+        return solving
     post = await _post(study, model, electrical_frequency_hz)
+    failed = post.pop("_failed", None)
+    if failed:
+        return failed
     return {"ok": True, "stage": "post", **post, "result": {"stage": "post", **sup.check_verdict(post["health"])},
             "seconds": round(time.time() - t0, 3)}
 
 
 # =========================================================================== run
 
-def _finish_job(job: dict, resp: dict) -> None:
-    job["done"] = True
-    job["finished"] = time.time()
-    job["response"] = envelope(resp)
+def _stop_runner(runner: Any) -> None:
     try:
-        job["runner"].stop()
-    except Exception:
+        runner.stop()
+    except Exception:  # noqa: BLE001 - the worker is gone either way
         pass
 
 
-@mcp.tool()
+def _finish_job(job: dict, resp: dict) -> None:
+    if job.get("runner") is not None:   # stop() waits for the process (up to 10 s): never on the event loop
+        threading.Thread(target=_stop_runner, args=(job["runner"],), daemon=True).start()
+    if job.get("done"):                 # jmag_cancel_run already closed the job: keep its answer
+        return
+    job["done"] = True
+    job["finished"] = time.time()
+    job["response"] = envelope(resp)
+    VERIFY.invalidate(job.get("study"), job.get("model"))   # checks made during the solve saw no final results
+
+
+def _job_response(fut: Any) -> dict:
+    """The worker response of a finished run future; an exception (runner died, connect timed out) as an error."""
+    if fut.cancelled():
+        return {"ok": False, "error": {"message": "the run was dropped", "hint": "jmag_status, then jmag_run again"}}
+    e = fut.exception()
+    if e is None:
+        return fut.result()
+    hint = ("JMAG may be blocked by a dialog: jmag_dialogs / jmag_screenshot, then jmag_run again"
+            if isinstance(e, TimeoutError) else
+            "the runner process ended, but JMAG may still be solving: check jmag_status (solver_processes) before "
+            "jmag_run again")
+    return {"ok": False, "error": {"type": type(e).__name__, "message": str(e) or repr(e), "hint": hint}}
+
+
+_CANCELLED = {"ok": False, "error": {"message": "cancelled by user before the solve started",
+                                     "hint": "jmag_run it again when needed"}}
+
+
+@tool(DESTRUCTIVE)
 async def jmag_run(study: str, wait_seconds: float = 120, overwrite: bool = True, check_first: bool = True,
                    force: bool = False, electrical_frequency_hz: float | None = None, model: str | None = None) -> dict:
     """Solve a study. Runs in a separate runner process so the bridge stays responsive.
 
     - check_first: runs jmag_check(stage='pre') and refuses on errors unless force=true.
-    - Waits up to wait_seconds; if still running returns state='running' -> poll jmag_run_status (progress, ETA,
-      convergence) or stop with jmag_cancel_run.
-    - On completion returns solver report + post-run health check.
+    - overwrite=true (default) deletes the study's existing results first; false refuses when there are any.
+    - Waits up to wait_seconds (0 = return at once), plus the pre-check before and the post-check after it; if still
+      running returns state='running' -> poll jmag_run_status (progress, ETA, convergence) or stop with
+      jmag_cancel_run. The solve goes on when your client gives up on this call or disconnects. Save first
+      (jmag_save_project): a client that kills the server's process tree mid-solve takes Designer down at the solve's end.
+    - Solves the current design-table case and replaces only that case's results.
+    - On completion returns solver report + post-run health check. Use results only when ok=true.
     """
     B.need_install()
-    if B.job and not B.job.get("done"):
-        return {"ok": False, "error": {"message": f"already running {B.job['study']}", "hint": "jmag_run_status / jmag_cancel_run"}}
+    refused = _busy() or _bad_wait(wait_seconds) or _bad_frequency(electrical_frequency_hz)
+    if refused:
+        return refused
+    _STARTING.append(study)     # no await between _busy() and here: a parallel jmag_run cannot pass both
+    try:
+        refused = await _start_run(study, overwrite, check_first, force, electrical_frequency_hz, model)
+    finally:
+        _STARTING.clear()
+    if refused:
+        return refused
+    await asyncio.wait({B.job["future"]}, timeout=wait_seconds)
+    await asyncio.sleep(0.05)
+    return await jmag_run_status()
+
+
+async def _start_run(study: str, overwrite: bool, check_first: bool, force: bool,
+                     electrical_frequency_hz: float | None, model: str | None) -> dict | None:
+    """Pre-check, start the runner and register the job as B.job; an error envelope when it was not started."""
     pre = None
     if check_first:
         f = await _facts(study, model)
@@ -877,6 +1231,8 @@ async def jmag_run(study: str, wait_seconds: float = 120, overwrite: bool = True
         c = runner.call("connect", 120, pid=pid, launch=False, visible=True)
         if not c.get("ok"):
             return c
+        if job.get("cancel_requested"):
+            return _CANCELLED
         args = {"study": study, "overwrite": overwrite}
         if model:
             args["model"] = model
@@ -889,16 +1245,13 @@ async def jmag_run(study: str, wait_seconds: float = 120, overwrite: bool = True
     loop = asyncio.get_running_loop()
     fut = loop.run_in_executor(None, work)
     job["future"] = fut
-    fut.add_done_callback(lambda f: _finish_job(job, f.result() if not f.exception() else
-                                                {"ok": False, "error": {"message": repr(f.exception())}}))
+    fut.add_done_callback(lambda f: _finish_job(job, _job_response(f)))
     B.job = job
     B._journal("run", {"study": study, "model": model, "overwrite": overwrite}, None)
-    await asyncio.wait({fut}, timeout=wait_seconds)
-    await asyncio.sleep(0.05)
-    return await jmag_run_status()
+    return None
 
 
-@mcp.tool()
+@tool(READ_ONLY)
 async def jmag_run_status() -> dict:
     """Progress of the current/last solve: steps done / total, elapsed, ETA, nonlinear convergence, dialogs.
     When finished: the solver report plus the post-run health check.
@@ -907,13 +1260,20 @@ async def jmag_run_status() -> dict:
     messages say the solver aborted (solver_aborted=true, e.g. "The solver module jam was aborted", "jam.exe failed to
     execute", "Size of point array is zero") even if the study still reports results: treat them as unusable.
     Also false with run_incomplete=true when the solver's jmonitor counted fewer steps than configured on a
-    Transient run without a step-retiming message (post finding RUN_INCOMPLETE; unverified live).
+    Transient run without a step-retiming message (post finding RUN_INCOMPLETE; unverified live), and with
+    cancelled=true after jmag_cancel_run stopped it (partial results).
 
     No run started by this bridge (after a server restart, or a solve started in the GUI): returns state='running'
     with owned=false when a solver process or a 'Run Analysis' window exists (ok=true), else ok=false with
-    state='none'; both carry solver_processes, newest_monitor_age_s and stalled (see jmag_status).
+    state='none', or state='unknown' when Windows did not answer the process query (solver_query_error); all carry
+    solver_processes, newest_monitor_age_s and stalled (see jmag_status).
     """
     job = B.job
+    active = _active_op()
+    if active and active[0] == "run" and (not job or job.get("done")):   # jmag_loss_study / inductance_static
+        return {**await _unowned_run_status(), "ok": True, "state": "running", "owned": True, "elapsed_s": active[1],
+                "hint": "a blocking tool (jmag_loss_study or jmag_experiment inductance_static) is solving: its own call "
+                        "returns the result; if your client gave up on it, poll here until this state ends"}
     if not job:
         return await _unowned_run_status()
     if job.get("kind") == "cases":  # jmag_run_cases job (advanced section below)
@@ -927,7 +1287,7 @@ async def jmag_run_status() -> dict:
         st["ok"] = True
         st["state"] = "running"
         if job.get("folder"):
-            pr = solver_monitor.progress(job["folder"])
+            pr = sup.fresh_progress(job["folder"], elapsed)
             st.update(pr)
             tot = job.get("total_steps")
             if tot and pr.get("steps_done"):
@@ -935,7 +1295,7 @@ async def jmag_run_status() -> dict:
                 st["percent"] = round(100 * frac, 1)
                 st["eta_s"] = round(elapsed * (1 - frac) / frac, 0) if frac > 0 else None
             st["convergence"] = solver_monitor.convergence(job["folder"])
-        dlg = await asyncio.to_thread(winui.dialogs)
+        dlg = _windows(await asyncio.to_thread(winui.dialogs))
         for d in dlg:
             if d.get("kind") == "progress":
                 st["jmag_progress_window"] = winui.parse_progress(d.get("text", ""))
@@ -948,23 +1308,43 @@ async def jmag_run_status() -> dict:
     st["state"] = "finished" if resp.get("ok") else "failed"
     st["run"] = resp
     if "post" not in job:
-        job["post"] = await _post(job["study"], job["model"], job.get("freq"), resp)
-    st["post"] = job["post"]
-    log = solver_monitor.log_messages(job["folder"]) if job.get("folder") else []
+        post = await _post(job["study"], job["model"], job.get("freq"), resp)
+        failed = post.pop("_failed", None)
+        if failed and "not connected" in str((failed.get("error") or {}).get("message")) and job.get("pid"):
+            # the main worker was restarted during the solve (a read timed out) and cannot be reconnected until now
+            if (await run_op("connect", 120, pid=job["pid"], launch=False, visible=True)).get("ok"):
+                post = await _post(job["study"], job["model"], job.get("freq"), resp)
+                failed = post.pop("_failed", None)
+        if failed or "CHECK_NOT_RUN" in {f.get("code") for f in post["health"]["findings"]}:
+            st["post"] = post           # not kept: the next jmag_run_status tries again
+            st["hint"] = "the post-run check could not run: jmag_connect if JMAG is not connected, then jmag_run_status"
+        else:
+            job["post"] = st["post"] = post
+    else:
+        st["post"] = job["post"]
+    body = next((d for d in (resp.get("result"), (resp.get("error") or {}).get("data")) if isinstance(d, dict)), {})
+    folder = body.get("calc_folder") or job.get("folder")       # the folder this run really used
+    log = solver_monitor.log_messages(folder) if folder else []
     if log:
         st["solver_log_warnings"] = log[:20]
     aborted = health.solver_abort_messages(resp, log)
     st["solver_aborted"] = bool(aborted)
-    short = next((f for f in ((job["post"].get("health") or {}).get("findings") or [])
+    cancelled = bool(job.get("cancel_requested"))
+    if cancelled:
+        st["cancelled"] = True
+    short = next((f for f in ((st["post"].get("health") or {}).get("findings") or [])
                   if f.get("code") == "RUN_INCOMPLETE"), None)
     st["run_incomplete"] = bool(short)
-    st["ok"] = bool(resp.get("ok")) and not aborted and not short
+    st["ok"] = bool(resp.get("ok")) and not aborted and not short and not cancelled
     if not st["ok"]:
         run_err = resp.get("error") or {}
         hint = ("no usable results: read run.error, post.health and solver_log_warnings, fix the model (often a "
                 "material curve, the mesh or a condition), then jmag_run again")
         if aborted:
             st["error"] = {"message": f"the solver aborted: {aborted[0]}", "hint": hint}
+        elif cancelled and resp.get("ok"):
+            st["error"] = {"message": "the solve was stopped with jmag_cancel_run: partial results only",
+                           "hint": "do not use its numbers; jmag_run it again"}
         elif short and resp.get("ok"):
             st["error"] = {"message": f"RUN_INCOMPLETE: {short['message']}", "hint": short.get("fix") or hint}
         else:
@@ -972,10 +1352,15 @@ async def jmag_run_status() -> dict:
     return st
 
 
+def _windows(rows: list[dict]) -> list[dict]:
+    """Real windows only: when the UI query times out winui answers one row {"error": ...}, which is no dialog."""
+    return [d for d in rows if "error" not in d]
+
+
 async def _unowned_run_status() -> dict:
     """jmag_run_status when this bridge holds no job: report solves it does not own."""
     st: dict = {"owned": False, **await _solver_status()}
-    windows = await asyncio.to_thread(winui.dialogs, "Run Analysis")
+    windows = _windows(await asyncio.to_thread(winui.dialogs, "Run Analysis"))
     st["run_analysis_window"] = bool(windows)
     if windows:
         st["jmag_progress_window"] = winui.parse_progress(windows[0].get("text", ""))
@@ -984,6 +1369,11 @@ async def _unowned_run_status() -> dict:
                   hint="a solve is running that this bridge did not start (server restart or GUI run): wait and "
                        "poll jmag_run_status / jmag_status; stop it only with jmag_cancel_run"
                        + ("; stalled=true: check jmag_dialogs and jmag_screenshot" if st.get("stalled") else ""))
+        return st
+    if st.get("solver_query_error"):
+        st.update(ok=False, state="unknown", error={
+            "message": f"the solver processes could not be listed: {st['solver_query_error']}",
+            "hint": "call jmag_run_status again; until it answers, do not assume that no solver is running"})
         return st
     st.update(ok=False, state="none", error={"message": "no run started in this session and no solver is running",
                                              "hint": "start one with jmag_run"})
@@ -1009,8 +1399,14 @@ async def _abort_protocol(folder: str | None, steps: list[str], pid: int | None 
 
     Returns solver_stopped_verified: True only when a solver process matched `folder` before the Abort and none is
     left at the end. Without a folder nothing is waited for or killed (solver_processes(None) is every solver on the
-    machine); when no process matched the folder (already gone, or e.g. an 8.3 short path on the command line) the
-    stop is reported as not verified instead of complete."""
+    machine); when no process matched the folder (already gone, or e.g. an 8.3 short path on the command line), or
+    the process query failed, the stop is reported as not verified instead of complete."""
+    def unknown(procs: list) -> bool:
+        why = solver_monitor.query_error(procs)
+        if why:
+            steps.append(f"the solver processes could not be listed ({why}); not verified stopped")
+        return bool(why)
+
     if not folder:
         await _press_abort(steps, pid)
         steps.append("solver tree not killed: the calc folder of this run is unknown, so its solver process cannot "
@@ -1018,23 +1414,29 @@ async def _abort_protocol(folder: str | None, steps: list[str], pid: int | None 
         return False
     matched = await asyncio.to_thread(solver_monitor.solver_processes, folder)
     await _press_abort(steps, pid)
+    if unknown(matched):
+        return False
     if not matched:
         steps.append(f"no solver process matched calc folder {folder!r}; not verified stopped")
         return False
     for _ in range(20):
-        if not await asyncio.to_thread(solver_monitor.solver_processes, folder):
+        left = await asyncio.to_thread(solver_monitor.solver_processes, folder)
+        if not left and not solver_monitor.query_error(left):
             return True
         await asyncio.sleep(0.5)
+    if unknown(left):
+        return False
     killed = await asyncio.to_thread(solver_monitor.kill_solver, folder)
     steps.append(f"terminated solver processes {killed}")
-    return not await asyncio.to_thread(solver_monitor.solver_processes, folder)
+    left = await asyncio.to_thread(solver_monitor.solver_processes, folder)
+    return not unknown(left) and not left
 
 
 _NOT_VERIFIED_HINT = ("the solver was not verified stopped: check jmag_status.solver_processes (and stalled); if a "
                       "solver of this project still runs, wait or end it in Task Manager")
 
 
-@mcp.tool()
+@tool(DESTRUCTIVE)
 async def jmag_cancel_run() -> dict:
     """Stop the running solve safely.
 
@@ -1047,19 +1449,24 @@ async def jmag_cancel_run() -> dict:
     No bridge-owned run (server restart, GUI-started solve) but a 'Run Analysis' window of the connected JMAG is
     open: the same protocol runs on that instance only. Verified on 23.0 (2026-11-09, 2D SPM, 4001-step run
     stopped at step ~800): Abort -> 'Yes, and open results' -> the solver exited by itself within the 10 s wait,
-    Designer stayed alive, about 13 s in all. The kill fallback (exactly one calc folder of the connected project)
-    was not needed there and is not verified live.
+    Designer stayed alive, about 13 s in all. The kill fallback was needed for a 20001-step run that was already
+    writing its result files (2026-12-21): JMAG's windows did not answer meanwhile, the solver was terminated after the
+    prompt was answered, Designer stayed alive, 166 s in all. Blocks up to ~4 min in such a case.
     The kill fallback only ever targets the solver working in this run's calc folder: if that folder is unknown
     nothing is killed (other solves on the machine survive) and the steps say so. solver_stopped_verified is true
     only when a solver of that folder was seen before Abort and is gone afterwards; false (no folder, or no process
-    matched it, e.g. an 8.3 short path) means "not verified stopped": check jmag_status.solver_processes.
+    matched it, e.g. an 8.3 short path, or Windows did not answer the process query) means "not verified stopped":
+    check jmag_status.solver_processes. designer_alive=false: JMAG closed during the stop (seen on 23.0 when the MCP
+    session that started the solve had been killed): reconnect and reopen the last saved project.
     """
     job = B.job
     if not job:
         return await _cancel_unowned()
     if job.get("done"):
-        return {"ok": False, "error": {"message": "nothing is running",
-                                       "hint": "the last run of this bridge has finished; jmag_run_status shows it"}}
+        r = await _cancel_unowned()     # a later solve started in the GUI of the connected JMAG
+        return r if r["ok"] else {"ok": False, "error": {
+            "message": "nothing is running", "hint": "the last run of this bridge has finished; jmag_run_status shows it"}}
+    job["cancel_requested"] = True      # a run still being set up stops before Run; its results are never "finished"
     if job.get("kind") == "cases":  # stop starting new cases; kill target = current case folder
         _cases_cancel_prepare(job)
     elif not job.get("folder"):    # jmag_run whose calc_folder lookup failed at start: try once more
@@ -1067,20 +1474,43 @@ async def jmag_cancel_run() -> dict:
         job["folder"] = (r.get("result") or {}).get("folder") if r.get("ok") else None
     steps: list[str] = []
     verified = await _abort_protocol(job.get("folder"), steps, job.get("pid"))
-    for _ in range(60):
+    for k in range(60):
         if job.get("done"):
             break
+        if k % 10 == 9 and "pressed Abort" not in steps:    # the progress window may open only now
+            await _press_abort(steps, job.get("pid"))
         await asyncio.sleep(0.5)
+    if job.get("done") and job.get("kind") != "cases" and (job.get("response") or {}).get("ok") \
+            and "pressed Abort" not in steps and not any(x.startswith("terminated") for x in steps):
+        job["cancel_requested"] = False
+        job.pop("post", None)
+        steps.append("the run finished by itself before it could be stopped: its results are complete")
     if not job.get("done"):
-        job["runner"].kill()
+        await asyncio.to_thread(job["runner"].kill)
         steps.append("released the runner worker (Designer did not return from Run)")
         job["done"] = True
         job["finished"] = time.time()
-        job["response"] = {"ok": False, "error": {"message": "cancelled by user"}}
+        job["response"] = {"ok": False, "error": {
+            "message": "cancelled by user", "hint": "jmag_status: no solver_processes left? then jmag_run it again"}}
+        VERIFY.invalidate(job.get("study"), job.get("model"))
     leftover = await asyncio.to_thread(winui.dialogs)
     hint = "if dialogs_left is not empty, inspect/close them with jmag_dialogs"
-    return {"ok": True, "steps": steps, "dialogs_left": leftover, "solver_stopped_verified": verified,
-            "hint": hint if verified else f"{_NOT_VERIFIED_HINT}; {hint}"}
+    return await _with_designer_state({
+        "ok": True, "steps": steps, "dialogs_left": leftover, "solver_stopped_verified": verified,
+        "hint": hint if verified else f"{_NOT_VERIFIED_HINT}; {hint}"}, job.get("pid"))
+
+
+async def _with_designer_state(out: dict, pid: int | None) -> dict:
+    """Add designer_alive to a cancel answer. Designer 23.0 crashed (ProcessLink.dll) when a solve was stopped whose
+    runner process had been killed together with its MCP client: the solver is gone, and so is the open project."""
+    from .worker.ops import pid_alive
+    if not pid:
+        return out
+    if await asyncio.to_thread(pid_alive, pid):
+        return {**out, "designer_alive": True}
+    return {**out, "designer_alive": False,
+            "hint": f"JMAG-Designer (pid {pid}) is no longer running: jmag_connect(launch_new=true), then "
+                    f"jmag_open_project of the last saved project; jmag_cleanup removes its leftover helpers; {out['hint']}"}
 
 
 async def _cancel_unowned() -> dict:
@@ -1090,7 +1520,8 @@ async def _cancel_unowned() -> dict:
     Acts on the connected JMAG instance only: its pid (app_info, else the remembered pid) filters the windows, and
     the solver tree is killed only when exactly one solver calc folder lies in that instance's project
     (<project>.jfiles). Other JMAG instances' windows and solvers are never touched."""
-    info = await run_op("app_info", 60)
+    # While the main worker itself is solving (loss study), app_info would wait behind that solve.
+    info = {} if (_active_op() or ("",))[0] == "run" else await run_op("app_info", 60)
     res = (info.get("result") or {}) if info.get("ok") else {}
     pid = res.get("jmag_pid") or load_state().get("jmag_pid")
     project = res.get("project_path")
@@ -1098,7 +1529,7 @@ async def _cancel_unowned() -> dict:
         return {"ok": False, "error": {"message": "no run of this bridge and no connected JMAG instance",
                                        "hint": "jmag_connect(pid=...) to the instance that is solving, then call "
                                                "jmag_cancel_run again"}}
-    windows = await asyncio.to_thread(winui.dialogs, "Run Analysis", pid=pid)
+    windows = _windows(await asyncio.to_thread(winui.dialogs, "Run Analysis", pid=pid))
     if not windows:
         return {"ok": False, "error": {"message": f"nothing is running in the connected JMAG (pid {pid}): no bridge "
                                                   "job and no 'Run Analysis' window",
@@ -1115,15 +1546,17 @@ async def _cancel_unowned() -> dict:
         steps.append(f"solver tree not killed: {len(folders)} calc folder(s) of project {project!r} among {every}; "
                      "check jmag_status.solver_processes")
     leftover = await asyncio.to_thread(winui.dialogs, "", pid=pid)
-    return {"ok": True, "steps": steps, "dialogs_left": leftover, "owned": False, "solver_stopped_verified": verified,
-            "hint": "confirm with jmag_status that solver_processes is empty; inspect dialogs_left with jmag_dialogs; "
-                    "the study keeps only the steps solved before the stop"}
+    return await _with_designer_state({
+        "ok": True, "steps": steps, "dialogs_left": leftover, "owned": False, "solver_stopped_verified": verified,
+        "hint": "confirm with jmag_status that solver_processes is empty; inspect dialogs_left with jmag_dialogs; "
+                "the study keeps only the steps solved before the stop"}, pid)
 
 
-@mcp.tool()
+@tool(DESTRUCTIVE)
 async def jmag_cleanup() -> dict:
     """Kill orphaned JMAG helper processes (Geometry Editor 'modeller.exe' left behind by Designer instances that
-    exited) and report solver processes. Safe: only touches helpers whose parent Designer no longer exists."""
+    exited) and report solver processes. Safe: only touches helpers whose parent Designer no longer exists;
+    kept_modeller_pids lists Geometry Editors started by hand, which are left alone."""
     t0 = time.time()
     try:
         return wrap(await asyncio.to_thread(solver_monitor.cleanup_orphans), t0=t0)
@@ -1132,7 +1565,7 @@ async def jmag_cleanup() -> dict:
                                              "hint": "run it again; if it keeps failing use Task Manager"})
 
 
-@mcp.tool(annotations=READ_ONLY)
+@tool(READ_ONLY)
 async def jmag_solver_report(study: str, model: str | None = None) -> dict:
     """Solver report of a study: errors, warnings (e.g. nonlinear non-convergence), element count and the calculation
     folder. Blocks up to 120 s. First stop when a run aborted or a result table is empty.
@@ -1155,7 +1588,7 @@ def _case_busy(case: int | None) -> dict | None:
         "hint": "poll jmag_run_status until finished, then read case results; omit case to read the current case"}}
 
 
-@mcp.tool()
+@tool(READ_ONLY)
 async def jmag_list_results(study: str, case: int | None = None, model: str | None = None) -> dict:
     """Result tables of a solved study (name, unit, columns, rows): torque, flux linkage, currents, voltages, losses ...
     case: design-table case index (0-based, see jmag_case_table); default = current case."""
@@ -1165,13 +1598,14 @@ async def jmag_list_results(study: str, case: int | None = None, model: str | No
     return await run_op("list_results", 120, study=study, case=case, model=model)
 
 
-@mcp.tool()
+@tool(READ_ONLY)
 async def jmag_get_result(study: str, table: str, columns: list[str] | None = None, electrical_frequency_hz: float | None = None,
                           max_points: int = 120, case: int | None = None, model: str | None = None,
                           n_harmonics: int = 10) -> dict:
     """One result table with statistics (mean, rms, min, max, pk-pk, ripple) and, if electrical_frequency_hz is given,
     harmonics/THD over the last electrical period. table = display name ('Torque', 'Coil Flux-Linkage') or JMAG key
-    ('FEMCoilFlux', 'LineCurrent', 'TerminalVoltage'). Series are downsampled to max_points (use jmag_export_results for all).
+    ('FEMCoilFlux', 'LineCurrent', 'TerminalVoltage'). Series are thinned to <= max_points
+    (default 120) rows; jmag_export_results writes all of them.
     last_period.harmonic_amplitudes: PEAK amplitudes, index k = order k of the electrical frequency ([0] = DC,
     [1] = fundamental), over the last full electrical period (endpoint excluded). n_harmonics: their count =
     orders 0 .. n_harmonics-1 (default 10 -> orders 0-9, max 64; also limited by samples per period / 2). A
@@ -1185,6 +1619,11 @@ async def jmag_get_result(study: str, table: str, columns: list[str] | None = No
     busy = _case_busy(case)
     if busy:
         return busy
+    bad = _bad_frequency(electrical_frequency_hz)
+    if bad:
+        return bad
+    if max_points < 1:
+        return _bad_input(ValueError(f"max_points must be >= 1, got {max_points!r}"), "use the default 120")
     if not isinstance(n_harmonics, int) or isinstance(n_harmonics, bool) or not 1 <= n_harmonics <= 64:
         return _bad_input(ValueError(f"n_harmonics must be an integer 1..64, got {n_harmonics!r}"),
                           "use the default 10 (orders 0-9) or up to 64")
@@ -1195,12 +1634,17 @@ async def jmag_get_result(study: str, table: str, columns: list[str] | None = No
     x = r["x"]
     stats = {}
     for col, ys in r["columns"].items():
-        s = _round(health.waveform_stats(ys))
-        if electrical_frequency_hz and r["x_name"] == "time" and len(x) > 4:
+        s = sup.column_stats(ys)
+        if "non_finite" in s:
+            env["warnings"] = env.get("warnings", []) + [f"{col}: {s['non_finite']} NaN / Inf value(s), shown as null: "
+                                                         "the solution is not usable (jmag_solver_report)"]
+        elif electrical_frequency_hz and r["x_name"] == "time" and len(x) > 4:
             px, py = health.last_period(x, ys, 1.0 / electrical_frequency_hz)
             h = health.harmonics(py, orders=max(THD_ORDERS, n_harmonics - 1))
             h_thd = health.harmonics(py, orders=THD_ORDERS)   # THD over orders 2..15, independent of n_harmonics
-            if h:
+            if not h:
+                s["last_period_note"] = "no harmonics: the results hold less than one electrical period (or < 4 samples)"
+            else:
                 s["last_period"] = {"mean": sum(py) / len(py), "fundamental": h["fundamental"],
                                     "thd_pct": h_thd.get("thd_pct"),  # None for DC-dominant tables (torque)
                                     "harmonic_amplitudes": [float(f"{a:.4g}") for a in h["amplitudes"][:n_harmonics]]}
@@ -1208,7 +1652,7 @@ async def jmag_get_result(study: str, table: str, columns: list[str] | None = No
             if p:
                 s["periodicity"] = p
         stats[col] = s
-    stride = max(1, len(x) // max_points)
+    stride = max(1, math.ceil(len(x) / max_points))
     env["result"] = {"table": r["table"], "unit": r["unit"], "x_name": r["x_name"], "x_unit": r["x_unit"],
                      "rows": len(x), "stats": stats, "stride": stride, "x": x[::stride],
                      "series": {c: v[::stride] for c, v in r["columns"].items()},
@@ -1216,20 +1660,30 @@ async def jmag_get_result(study: str, table: str, columns: list[str] | None = No
     return env
 
 
-@mcp.tool()
+@tool(WRITES)
 async def jmag_export_results(study: str, out_dir: str, tables: list[str] | None = None, model: str | None = None) -> dict:
     """Export result tables to CSV, one file per table (x column plus data columns), into out_dir.
     tables: table names or titles as jmag_list_results shows them (default: all). Full resolution; use jmag_get_result
     for statistics and downsampled series. result.unverified lists the checks (post-check, physics-check) not yet run
     on these results this session. Blocks up to 900 s.
     """
-    env = await run_op("export_results", 900, study=study, out_dir=out_dir, tables=tables, model=model)
+    env = await run_op("export_results", 900, study=study, out_dir=_abs(out_dir), tables=tables, model=model)
     if env.get("ok") and isinstance(env.get("result"), dict):
         env["result"]["unverified"] = VERIFY.unverified(study, model)
+        if tables:
+            titles = [str(w.get("table") or "") for w in env["result"].get("written") or []]
+            have = {n.strip().lower() for t in titles for n in (t, t.partition(":")[0])}
+            missing = [t for t in tables if t.strip().lower() not in have]
+            if missing:
+                env["result"]["missing_requested"] = missing
+                env["warnings"] = [f"no result table named {missing}: not exported"]
+            if not titles:
+                env.update(ok=False, error={"message": f"nothing exported: no result table named {missing}",
+                                            "hint": "copy the names from jmag_list_results"})
     return env
 
 
-@mcp.tool()
+@tool(WRITES)
 async def jmag_contour_image(study: str, result_type: str = "MagneticFluxDensity", component: str = "Absolute",
                              step: int | None = None, path: str | None = None, model: str | None = None) -> list:
     """Contour plot image (default |B| at the last step) with min/max values. The fastest sanity check of a field
@@ -1243,6 +1697,7 @@ async def jmag_contour_image(study: str, result_type: str = "MagneticFluxDensity
 READ_ONLY_OPS |= {"field_export"}
 _FIELD_CACHE: dict = {}      # (jplot, mtime, step, quantities) -> {"data", "path"}; the last few exports
 _FIELD_CACHE_SIZE = 4
+PROBE_MAX_POINTS = 720    # samples per series in the jmag_field_probe answer
 B_FAMILY = ("B", "Br", "Bt")
 RENDER_ERRORS = (AttributeError, RuntimeError)
 RENDER_HINT = ('the field renderer failed inside matplotlib; field plots need matplotlib >= 3.8: '
@@ -1314,7 +1769,7 @@ def _save_field(data: dict, entry: dict | None, out: str | None = None) -> str:
 
 
 
-@mcp.tool(annotations=READ_ONLY)
+@tool(READ_ONLY)
 async def jmag_field_data(study: str, step: int | None = None, quantities: list[str] | None = None,
                           out: str | None = None, case: int | None = None, model: str | None = None,
                           per_part: list[str] | None = None) -> dict:
@@ -1371,7 +1826,7 @@ async def jmag_field_data(study: str, step: int | None = None, quantities: list[
 
 
 
-@mcp.tool(annotations=READ_ONLY)
+@tool(READ_ONLY)
 async def jmag_field_plot(study: str | None = None, step: int | None = None, quantity: str = "B",
                           flux_lines: bool = True, parts: list[str] | None = None, hide_air: bool = True,
                           show_mesh: bool = False, smooth: bool = True, kind: str = "field", out: str | None = None, cmap: str | None = None,
@@ -1435,7 +1890,7 @@ async def jmag_field_plot(study: str | None = None, step: int | None = None, qua
 
 
 
-@mcp.tool(annotations=READ_ONLY)
+@tool(READ_ONLY)
 async def jmag_field_probe(study: str | None = None, step: int | None = None, quantity: str = "B",
                            circle: dict | None = None, segment: dict | None = None, pole_pairs: int | None = None,
                            method: str = "auto", out: str | None = None, data_path: str | None = None,
@@ -1527,12 +1982,15 @@ async def jmag_field_probe(study: str | None = None, step: int | None = None, qu
         res["plot_error"] = f"{e} - {plotting.INSTALL_HINT}"
     except RENDER_ERRORS as e:
         res["plot_error"] = f"{type(e).__name__}: {e} - {RENDER_HINT}"
-    res["x"] = _sig(x)
-    res["values"] = {q: _sig(v) for q, v in series.items()}
+    keep = max(1, math.ceil(n / PROBE_MAX_POINTS))
+    if keep > 1:
+        res["stride"] = keep        # every keep-th sample; harmonics and the plot use all of them
+    res["x"] = _sig(x[::keep])
+    res["values"] = {q: _sig(v[::keep]) for q, v in series.items()}
     return with_image({"ok": True, "result": res})
 
 
-@mcp.tool()
+@tool(READ_ONLY)
 async def jmag_physics_check(study: str, check: str, coil: str | None = None, probe: str | None = None,
                              resistance: float | None = None, speed_rpm: float | None = None,
                              electrical_frequency_hz: float | None = None, model: str | None = None) -> dict:
@@ -1550,11 +2008,16 @@ async def jmag_physics_check(study: str, check: str, coil: str | None = None, pr
       or the only VoltageProbe, resistance = that Coil's Resistance. So jmag_physics_check(study, 'power_balance')
       is one call for a standard PMSM transient study.
     Envelope: ok=true means the check ran. result.passed / result.verdict (PASS | FAIL) say whether the physics held;
-    a failed invariant is ok=true, passed=false with result.hint naming the likely causes.
+    a failed invariant is ok=true, passed=false with result.hint naming the likely causes. verdict UNVERIFIED
+    (passed=false, result.reason): the data cannot decide it (zero current, less than one period ...); it does not
+    count as a check.
     """
     t0 = time.time()
     if check not in ("kvl", "energy", "power_balance"):
         return wrap(ok=False, t0=t0, error={"message": f"unknown check {check!r}", "hint": "kvl | energy | power_balance"})
+    bad = _solving(study) or _bad_frequency(electrical_frequency_hz)
+    if bad:
+        return {**bad, "seconds": round(time.time() - t0, 3)}
     defaults: dict = {}
     need_kvl = check == "kvl" and not (coil and probe and resistance is not None)
     need_pb = check == "power_balance" and not (speed_rpm and electrical_frequency_hz)
@@ -1571,7 +2034,8 @@ async def jmag_physics_check(study: str, check: str, coil: str | None = None, pr
     body = sup.invariant_verdict(check, res["result"])
     if defaults:
         body["defaults_used"] = defaults
-    VERIFY.mark_physics(study, model, {k: body[k] for k in ("check", "passed", "verdict") if k in body})
+    VERIFY.mark_physics(study, model, {k: body[k] for k in ("check", "passed", "verdict", "unverified", "reason")
+                                        if k in body})
     return wrap(body, t0=t0)
 
 
@@ -1596,6 +2060,10 @@ async def _physics(study: str, check: str, coil: str | None, probe: str | None, 
         for e in (cur, vol, psi):
             if not e["ok"]:
                 return e
+        if not any(v for e, c in ((cur, coil), (vol, probe), (psi, coil)) for v in e["result"]["columns"][c]):
+            return {"ok": True, "result": {"coil": coil, "probe": probe, "ok": False, "unverified": True, "reason":
+                                           "current, voltage and flux linkage are all zero: nothing to verify; run the "
+                                           "check on an excited study"}}
         res = health.kvl_residual(cur["result"]["x"], cur["result"]["columns"][coil], vol["result"]["columns"][probe],
                                   psi["result"]["columns"][coil], resistance)
         return {"ok": True, "result": {"coil": coil, "probe": probe, "resistance_ohm": resistance, **res}}
@@ -1606,19 +2074,31 @@ async def _physics(study: str, check: str, coil: str | None, probe: str | None, 
         titles = {t["name"]: t for t in lr["result"]["tables"]}
         energy = await run_op("get_result", 120, study=study, table="Stored Energy", columns=["Total"], model=model)
         if not energy["ok"]:
+            if "not found" not in str((energy.get("error") or {}).get("message")):
+                return energy
             return {"ok": False, "error": {"message": "no 'Stored Energy' table",
                                            "hint": "enable output: jmag_set_properties(kind='study', values={'Energy': 1}) and re-run"}}
         W = energy["result"]["columns"]["Total"]
         if "Magnetic Flux of Current Condition" in titles:
-            psi = (await run_op("get_result", 120, study=study, table="Magnetic Flux of Current Condition", model=model))["result"]
-            cur = (await run_op("get_result", 120, study=study, table="Current of Current Condition", model=model))["result"]
+            psi_env = await run_op("get_result", 120, study=study, table="Magnetic Flux of Current Condition", model=model)
+            cur_env = await run_op("get_result", 120, study=study, table="Current of Current Condition", model=model)
+            if not (psi_env["ok"] and cur_env["ok"]):
+                return cur_env if psi_env["ok"] else psi_env
+            psi, cur = psi_env["result"], cur_env["result"]
+            lost = [c for c in psi["columns"] if c not in cur["columns"]]
+            if lost:
+                return {"ok": False, "error": {"message": f"no current column for the condition(s) {lost}",
+                                               "hint": "compare both tables with jmag_get_result"}}
             cols = list(psi["columns"])
             k = len(W) - 1
             res = health.inductance_consistency([psi["columns"][c][k] for c in cols], [cur["columns"][c][k] for c in cols], W[k])
             return {"ok": True, "result": {"conditions": cols, **res}}
         if "Coil Flux-Linkage" in titles:
-            psi = (await run_op("get_result", 300, study=study, table="Coil Flux-Linkage", model=model))["result"]
-            cur = (await run_op("get_result", 300, study=study, table="Circuit Current", model=model))["result"]
+            psi_env = await run_op("get_result", 300, study=study, table="Coil Flux-Linkage", model=model)
+            cur_env = await run_op("get_result", 300, study=study, table="Circuit Current", model=model)
+            if not (psi_env["ok"] and cur_env["ok"]):
+                return cur_env if psi_env["ok"] else psi_env
+            psi, cur = psi_env["result"], cur_env["result"]
             cols = [c for c in psi["columns"] if c in cur["columns"]]
             k = max(range(len(W)), key=lambda j: abs(W[j]))
             res = health.inductance_consistency([psi["columns"][c][k] for c in cols], [cur["columns"][c][k] for c in cols], W[k])
@@ -1639,6 +2119,9 @@ async def _physics(study: str, check: str, coil: str | None, probe: str | None, 
             if not e["ok"]:
                 return e
         coils = [c for c in psi["result"]["columns"] if c in cur["result"]["columns"]]
+        if not tq["result"]["columns"]:
+            return {"ok": False, "error": {"message": "the Torque table has no column",
+                                           "hint": "add a Torque condition on all rotor parts and jmag_run again"}}
         tcol = list(tq["result"]["columns"])[0]
         res = health.power_balance(cur["result"]["x"], {c: cur["result"]["columns"][c] for c in coils},
                                    {c: psi["result"]["columns"][c] for c in coils}, tq["result"]["columns"][tcol],
@@ -1654,7 +2137,7 @@ def _bad_input(e: Exception, hint: str) -> dict:
     return {"ok": False, "error": {"message": str(e), "hint": hint}}
 
 
-@mcp.tool(annotations=READ_ONLY)
+@tool(READ_ONLY)
 async def jmag_estimate(kind: str, params: dict | None = None) -> dict:
     """Analytic hand calculation to know the expected answer BEFORE trusting FEA (no JMAG needed).
 
@@ -1692,11 +2175,11 @@ async def jmag_estimate(kind: str, params: dict | None = None) -> dict:
         if kind in sup.DQ_KINDS:
             return {"ok": True, "result": sup.dq_estimate(kind, params)}
         return {"ok": True, "result": estimate.run(kind, params)}
-    except (ValueError, TypeError) as e:
+    except (ValueError, TypeError, ArithmeticError, KeyError) as e:
         return _bad_input(e, "fix the parameter named in the message; jmag_estimate(kind='list') shows every kind's parameters")
 
 
-@mcp.tool(annotations=READ_ONLY)
+@tool(READ_ONLY)
 async def jmag_units(convert: str, value: float, from_unit: str, to_unit: str, poles: int | None = None,
                      base: float | None = None) -> dict:
     """Convert a value between engineering units (pure, no JMAG).
@@ -1717,7 +2200,7 @@ async def jmag_units(convert: str, value: float, from_unit: str, to_unit: str, p
         return _bad_input(e, "check the unit spelling (see this tool's description) and pass poles for electrical units")
 
 
-@mcp.tool(annotations=READ_ONLY)
+@tool(READ_ONLY)
 async def jmag_winding_plan(slots: int, poles: int, phases: int = 3, layers: int = 2, coil_pitch: int | None = None,
                             turns: int | None = None, parallel_paths: int = 1) -> dict:
     """Winding layout from slot/pole/phase numbers (star of slots; pure, no JMAG).
@@ -1737,7 +2220,7 @@ async def jmag_winding_plan(slots: int, poles: int, phases: int = 3, layers: int
         return _bad_input(e, "pick a feasible combination (the message names the rule) or change layers/coil_pitch")
 
 
-@mcp.tool()
+@tool(WRITES)
 async def jmag_plot(kind: str, data: dict | None = None, csv_path: str | None = None, study: str | None = None,
                     table: str | None = None, x: str | None = None, y: list[str] | None = None, out: str | None = None,
                     title: str | None = None, electrical_frequency_hz: float | None = None,
@@ -1759,6 +2242,9 @@ async def jmag_plot(kind: str, data: dict | None = None, csv_path: str | None = 
     jmag_field_data JSON) - it forwards parts, flux_lines, show_mesh, cmap, vmin, vmax; here they only work with
     data = the field-data dict and default options (y=["B"] selects the quantity).
     """
+    bad = _bad_frequency(electrical_frequency_hz)
+    if bad:
+        return with_image(bad)
     if sum(v is not None for v in (data, csv_path, study)) != 1:
         return with_image(_bad_input(ValueError("pass exactly one of data, csv_path or study(+table)"),
                                      "e.g. jmag_plot(kind='waveform', study='Load', table='Torque')"))
@@ -1801,6 +2287,7 @@ async def _report_study(study: str, model: str | None, f_e: float | None, includ
     s["precheck"] = health.summarize(health.preflight(f, f_e))
     if f.get("has_result"):
         post = await _post(study, model, f_e, record=False)
+        post.pop("_failed", None)
         s["health"], s["convergence"], s["result_summary"] = post["health"], post["convergence"], post["result_summary"]
     if include_images:
         if f.get("has_result"):
@@ -1814,7 +2301,7 @@ async def _report_study(study: str, model: str | None, f_e: float | None, includ
     return s
 
 
-@mcp.tool()
+@tool(WRITES)
 async def jmag_make_report(title: str, studies: list[str], out_dir: str, include_images: bool = True,
                            notes: str | list[str] | None = None, electrical_frequency_hz: float | None = None,
                            invariants: dict | None = None, sweeps: list[dict] | None = None,
@@ -1831,6 +2318,10 @@ async def jmag_make_report(title: str, studies: list[str], out_dir: str, include
     notes / doubts: free text; doubts are merged with automatic ones (unchecked studies, failed invariants).
     The reproduction appendix and replay.py come from this session's journal. out_dir: a folder outside the repo.
     """
+    bad = _need_list(studies, "studies") or _bad_frequency(electrical_frequency_hz)
+    if bad:
+        return bad
+    out_dir = _abs(out_dir)
     rows = []
     for st in studies:
         s = await _report_study(st, model, electrical_frequency_hz, include_images)
@@ -1838,6 +2329,10 @@ async def jmag_make_report(title: str, studies: list[str], out_dir: str, include
         s["unverified"] = VERIFY.unverified(st, model)
         s["sweeps"] = [w for w in (sweeps or []) if w.get("study") == st or (len(studies) == 1 and not w.get("study"))]
         rows.append(s)
+    lost = {s["name"]: s["error"] for s in rows if s.get("error")}
+    if len(lost) == len(rows):
+        return {"ok": False, "error": {"message": f"no study could be read, no report written: {lost}",
+                                       "hint": "jmag_status (connected?) and jmag_inventory (study names)"}}
     if include_images and rows:
         m = await run_op("model_image", 120, path=out_path("model", None), **({"model": model} if model else {}))
         if m["ok"]:
@@ -1849,10 +2344,10 @@ async def jmag_make_report(title: str, studies: list[str], out_dir: str, include
                                       _journal_rows(True), B.install, doubts, loose)
     except OSError as e:
         return _bad_input(e, "choose a writable out_dir outside the repository")
-    return {"ok": True, "result": res}
+    return {"ok": True, "result": res, **({"warnings": [f"not in the report, could not be read: {lost}"]} if lost else {})}
 
 
-@mcp.tool(annotations=READ_ONLY)
+@tool(READ_ONLY)
 async def jmag_compare(study_a: str, study_b: str, tables: list[str] | None = None, threshold_pct: float = 1.0,
                        model: str | None = None, model_b: str | None = None) -> dict:
     """Compare two studies (mesh refinement, design variant, before/after a fix): setup differences that could
@@ -1885,20 +2380,28 @@ async def jmag_compare(study_a: str, study_b: str, tables: list[str] | None = No
     common = [n for n in names["a"] if n in names["b"]]
     wanted = [t for t in (tables or common) if t in common]
     stats: dict = {"a": {}, "b": {}}
+    unread: list[str] = []
     for key in ("a", "b"):
         for t in wanted:
             r = await run_op("get_result", 300, study=side[key]["study"], table=t, model=side[key]["model"])
             if r["ok"]:
-                stats[key][t] = {c: health.waveform_stats(v) for c, v in r["result"]["columns"].items()}
+                stats[key][t] = {c: health.waveform_stats(v) for c, v in r["result"]["columns"].items()
+                                 if health.finite(v)}
+                unread += [f"{side[key]['study']}/{t}/{c}: NaN or Inf" for c, v in r["result"]["columns"].items()
+                           if not health.finite(v)]
+            else:
+                unread.append(f"{side[key]['study']}/{t}: {(r.get('error') or {}).get('message')}")
     res = compare.compare_results(stats["a"], stats["b"], threshold_pct)
     res["not_compared"] = sorted(set(names["a"]) ^ set(names["b"]))
+    if unread:
+        res["unreadable"] = unread
     if tables:
         res["missing_requested"] = [t for t in tables if t not in common]
     out["results"] = res
     return {"ok": True, "result": out}
 
 
-@mcp.tool(annotations=READ_ONLY)
+@tool(READ_ONLY)
 async def jmag_inventory() -> dict:
     """Whole project tree: project path, models (dimension, part count) -> studies (type, solved, condition count
     and types, result-table count, calc folder). Flags unsolved studies and studies without conditions.
@@ -1944,7 +2447,7 @@ _NO_DOCS = {"message": "JMAG-Designer installation not found, so its manual cann
             "hint": "set JMAG_HOME to the JMAG-Designer folder; jmag_doctor diagnoses the install"}
 
 
-@mcp.tool()
+@tool(READ_ONLY)
 async def jmag_docs_search(query: str, limit: int = 6) -> dict:
     """Search the JMAG scripting manual installed on this machine (property names, flags, result types, API pages).
     limit: hits returned (default 6). result = {index, hits}; read a hit with jmag_docs_page. Confirm any property
@@ -1956,29 +2459,34 @@ async def jmag_docs_search(query: str, limit: int = 6) -> dict:
         return wrap(ok=False, t0=t0, error=dict(_NO_DOCS))
     try:
         info = await asyncio.to_thread(B.docs.ensure)
-        hits = await asyncio.to_thread(B.docs.search, query, limit)
-    except (OSError, ValueError) as e:
+        hits = await asyncio.to_thread(B.docs.search, query, max(1, limit))
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
         return wrap(ok=False, t0=t0, error={"message": f"manual index failed: {e}",
                                              "hint": "check the JMAG install's help folder; jmag_doctor"})
-    return wrap({"index": info, "hits": hits}, t0=t0)
+    none = {} if hits else {"hint": "a page must contain every word: use fewer or other words, or jmag_api_lookup"}
+    return wrap({"index": info, "hits": hits, **none}, t0=t0)
 
 
-@mcp.tool()
-async def jmag_docs_page(page: str, max_chars: int = 20000) -> dict:
+@tool(READ_ONLY)
+async def jmag_docs_page(page: str, max_chars: int = 20000, offset: int = 0) -> dict:
     """Full text of one manual page returned by jmag_docs_search, e.g. 'scriptMagneticSettings.html'. max_chars
-    truncates (default 20000). result = {page, text}; an unknown page gives ok=false.
+    truncates (default 20000). result = {page, text, total_chars[, next_offset]}; pass offset=next_offset for the rest.
     """
     t0 = time.time()
     if not B.install or B.docs is None:
         return wrap(ok=False, t0=t0, error=dict(_NO_DOCS))
     try:
-        return wrap({"page": page, "text": await asyncio.to_thread(B.docs.page, page, max_chars)}, t0=t0)
+        text = await asyncio.to_thread(B.docs.page, page, sys.maxsize)
+        start = max(0, offset)
+        end = start + max(1, max_chars)
+        return wrap({"page": page, "text": text[start:end], "total_chars": len(text),
+                     **({"next_offset": end} if end < len(text) else {})}, t0=t0)
     except KeyError:
         return wrap(ok=False, t0=t0, error={"message": f"page {page!r} not found",
-                                             "hint": "use a 'file' value returned by jmag_docs_search"})
+                                             "hint": "use a 'page' value returned by jmag_docs_search"})
 
 
-@mcp.tool()
+@tool(READ_ONLY)
 async def jmag_api_lookup(query: str, limit: int = 15) -> dict:
     """Look up JMAG Python API methods in the installed jmag/designer.py: 'Study.CreateCondition', 'CreateWire', or
     keywords like 'export image'. limit: hits (default 15). result = {hits}. Use before writing jmag_exec_python code,
@@ -1987,27 +2495,34 @@ async def jmag_api_lookup(query: str, limit: int = 15) -> dict:
     t0 = time.time()
     if not B.install or B.docs is None:
         return wrap(ok=False, t0=t0, error=dict(_NO_DOCS))
+    if not query.strip():
+        return wrap(ok=False, t0=t0, error={"message": "query is empty", "hint": "e.g. 'Study.CreateCondition'"})
     try:
-        return wrap({"hits": await asyncio.to_thread(B.docs.api_lookup, query, limit)}, t0=t0)
+        return wrap({"hits": await asyncio.to_thread(B.docs.api_lookup, query, max(1, limit))}, t0=t0)
     except (OSError, ValueError) as e:
         return wrap(ok=False, t0=t0, error={"message": f"API lookup failed: {e}",
                                              "hint": "jmag_doctor checks the JMAG Python install"})
 
 
-@mcp.tool()
+@tool(DESTRUCTIVE)
 async def jmag_exec_python(code: str, timeout_s: float = 600) -> dict:
     """Escape hatch for advanced features (PWM circuits, windings, parametric cases, optimisation ...).
 
     Runs Python 3.8 inside the worker with `app` (JMAG Application) in scope; set `result = ...` to return data,
-    print() is captured. JMAG errors are still detected via the message log. Look up APIs with jmag_api_lookup first.
+    print() is captured (last 20 kB). Not sandboxed: it has the user's file and process rights and none of the read-back
+    checks of the other tools. No solves here (use jmag_run); refused while a solve runs. JMAG errors are still detected via the message log. Look up APIs with jmag_api_lookup first.
     BLOCKING_TOOLS: blocks up to timeout_s (default 600 s); keep timeout_s below your client's tool timeout.
     """
+    if not code.strip():
+        return _bad_input(ValueError("code is empty"), "e.g. code='result = app.NumModels()'")
+    if not math.isfinite(timeout_s) or timeout_s <= 0:
+        return _bad_input(ValueError(f"timeout_s must be > 0, got {timeout_s!r}"), "seconds, default 600")
     return await run_op("exec_python", timeout_s, code=code)
 
 
 # =========================================================================== meta
 
-@mcp.tool()
+@tool(WRITES)
 async def jmag_self_test(keep_open: bool = False, work_dir: str | None = None) -> dict:
     """Known-answer test of the whole toolchain on this machine/license (~1-2 min, separate JMAG instance).
 
@@ -2035,7 +2550,7 @@ async def jmag_self_test(keep_open: bool = False, work_dir: str | None = None) -
     return with_first_run_note(wrap(body, t0=t0))
 
 
-@mcp.tool(annotations=READ_ONLY)
+@tool(READ_ONLY)
 async def jmag_doctor() -> dict:
     """Diagnose the installation without touching JMAG (no session, never attaches to or launches Designer; ~5 s).
 
@@ -2064,7 +2579,7 @@ def with_first_run_note(out: Any) -> Any:
     return {**out, **prompt}
 
 
-@mcp.tool()
+@tool(OPEN_WORLD)
 async def jmag_star_repo(action: str) -> dict:
     """Act on the user's answer to the one-time `first_run_note` (offer to star the repo on GitHub).
 
@@ -2089,7 +2604,7 @@ async def jmag_star_repo(action: str) -> dict:
 def _journal_rows(session_only: bool = True) -> list[dict]:
     rows = []
     if B.journal.is_file():
-        for line in B.journal.read_text(encoding="utf-8").splitlines():
+        for line in B.journal.read_text(encoding="utf-8", errors="replace").splitlines():
             try:
                 r = json.loads(line)
             except ValueError:
@@ -2099,16 +2614,19 @@ def _journal_rows(session_only: bool = True) -> list[dict]:
     return rows
 
 
-@mcp.tool()
+@tool(WRITES)
 async def jmag_journal(export_script: str | None = None, session_only: bool = True) -> dict:
     """Show the log of state-changing operations; export_script=path writes a replayable Python script
     (runs with JMAG's bundled Python) that reproduces the session - a reproducible record of the model build."""
     t0 = time.time()
     try:
         rows = _journal_rows(session_only)
-        out: dict = {"entries": len(rows), "last": rows[-30:]}
+        out: dict = {"entries": len(rows), "last": sup.shorten(rows[-30:], 400)}
         if export_script:
             from .replay import write_replay_script
+            export_script = _abs(export_script)
+            if not export_script.lower().endswith(".py"):
+                return _bad_input(ValueError("export_script must end with .py"), "e.g. D:/work/replay.py")
             out["script"] = write_replay_script(rows, export_script, B.install)
     except OSError as e:
         return wrap(ok=False, t0=t0, error={"message": f"journal could not be read or written: {e}",
@@ -2124,7 +2642,7 @@ async def jmag_journal(export_script: str | None = None, session_only: bool = Tr
 READ_ONLY_OPS |= {"capabilities", "case_table_get", "loss_results", "optimization_get"}
 
 
-@mcp.tool()
+@tool(READ_ONLY)
 async def jmag_capabilities(model: str | None = None) -> dict:
     """What this JMAG install, licence and API can do - call it before planning loss/map/optimisation work.
 
@@ -2138,7 +2656,7 @@ async def jmag_capabilities(model: str | None = None) -> dict:
     return with_first_run_note(await run_op("capabilities", 120, model=model))
 
 
-@mcp.tool()
+@tool(WRITES)
 async def jmag_case_table(study: str, action: str = "get", add_parameters: list[str] | None = None,
                           cases: list[dict] | None = None, set_cases: list[dict] | None = None,
                           remove_cases: list[int] | None = None, active: dict | None = None,
@@ -2232,13 +2750,14 @@ async def _run_cases_status(job: dict) -> dict:
     done = prog.get("done") or []
     if job["done"]:
         res = (job.get("response") or {}).get("result") or ((job.get("response") or {}).get("error") or {}).get("data")
-        if isinstance(res, dict) and isinstance(res.get("cases"), list) and res["cases"] and "state" in res["cases"][0]:
+        if isinstance(res, dict) and isinstance(res.get("cases"), list) and res["cases"] \
+                and ("state" in res["cases"][0] or "has_result" in res["cases"][0]):
             done = res["cases"]           # the worker's final rows are authoritative
         done = _cases_rows(job, done)
     if sel is not None:
         st["cases"] = sel
         st["cases_done"] = f"{len(done)}/{len(sel)}"
-    st["done"] = [{k: r.get(k) for k in ("case", "state", "seconds", "errors", "warnings", "reason") if k in r}
+    st["done"] = [{k: r.get(k) for k in ("case", "state", "has_result", "seconds", "errors", "warnings", "reason") if k in r}
                   for r in done]
     if not job["done"]:
         st["state"] = "running"
@@ -2246,12 +2765,12 @@ async def _run_cases_status(job: dict) -> dict:
         folder = prog.get("folder")
         if folder:
             job["folder"] = folder
-            pr = solver_monitor.progress(folder)
+            pr = sup.fresh_progress(folder, elapsed)
             st["current_case_progress"] = pr
             tot = job.get("total_steps")
             if tot and pr.get("steps_done"):
                 st["current_case_percent"] = round(100 * min(1.0, pr["steps_done"] / float(tot)), 1)
-        dlg = await asyncio.to_thread(winui.dialogs)
+        dlg = _windows(await asyncio.to_thread(winui.dialogs))
         blocking = [d for d in dlg if d.get("kind") != "progress"]
         if blocking:
             st["dialogs"] = blocking
@@ -2261,7 +2780,12 @@ async def _run_cases_status(job: dict) -> dict:
     resp = job["response"]
     interrupted = [r.get("case") for r in done if r.get("state") == "interrupted"]
     st["interrupted"] = interrupted
-    st["ok"] = bool(resp.get("ok")) and not interrupted
+    # A case without results (failed, or never started because of a cancel) is no success either; rows of
+    # method='optimization' carry has_result instead of a state.
+    unsolved = [r.get("case") for r in done if r.get("state") in ("failed", "cancelled")]
+    if done and all(r.get("has_result") is False for r in done):
+        unsolved = [r.get("case") for r in done]
+    st["ok"] = bool(resp.get("ok")) and not interrupted and not unsolved
     st["state"] = "finished" if st["ok"] else "failed"
     st["run"] = resp
     st["hint"] = ("read case k with jmag_list_results(study, case=k) / jmag_get_result(study, table, case=k); "
@@ -2271,10 +2795,18 @@ async def _run_cases_status(job: dict) -> dict:
                        "hint": f"do not use their results; solve them again with jmag_run_cases(study, "
                                f"cases={interrupted}) once nothing is running"}
         st["hint"] = st["error"]["hint"] + "; " + st["hint"]
+    elif unsolved and resp.get("ok"):
+        st["error"] = {"message": f"case(s) {unsolved} have no results (failed or not started)",
+                       "hint": f"read done[].errors, fix the setup, then jmag_run_cases(study, cases={unsolved}); the "
+                               "other cases are usable"}
+    elif not resp.get("ok"):
+        err = resp.get("error") or {}
+        st["error"] = {"message": err.get("message") or "the cases failed",
+                       "hint": err.get("hint") or "read done[].errors and jmag_solver_report, then jmag_run_cases again"}
     return st
 
 
-@mcp.tool()
+@tool(DESTRUCTIVE)
 async def jmag_run_cases(study: str, cases: list[int] | None = None, method: str = "loop", overwrite: bool = True,
                          wait_seconds: float = 60, model: str | None = None) -> dict:
     """Solve design-table cases (all, or cases=[0, 2]) in the separate runner process, like jmag_run.
@@ -2286,13 +2818,36 @@ async def jmag_run_cases(study: str, cases: list[int] | None = None, method: str
       jmag_optimization_table. Returns per-case state/seconds/solver errors/warnings when done.
     Case states: finished, failed, skipped, cancelled (never started) and interrupted (stopped mid-solve: the case
     solving at jmag_cancel_run, an interruption/abort message, or fewer jmonitor steps than configured; it keeps
-    partial results). Any interrupted case makes the final status ok=false with the cases=[...] to re-run.
+    partial results). Any interrupted, failed or cancelled case makes the final status ok=false with the
+    cases=[...] to re-run.
     Budget: each case costs one full solve - estimate with one jmag_run first. Then read case k with
     jmag_get_result(study, table, case=k) or compare cases with jmag_compare.
     """
     B.need_install()
-    if B.job and not B.job.get("done"):
-        return {"ok": False, "error": {"message": f"already running {B.job['study']}", "hint": "jmag_run_status / jmag_cancel_run"}}
+    refused = _busy() or _bad_wait(wait_seconds)
+    if refused:
+        return refused
+    if method not in ("loop", "all_cases", "optimization"):
+        return _bad_input(ValueError(f"unknown method {method!r}"), "loop | all_cases | optimization")
+    if cases is not None and (not cases or min(cases) < 0 or len(set(cases)) != len(cases)):
+        return _bad_input(ValueError(f"cases must be distinct 0-based case indices, got {cases}"),
+                          "omit cases to solve all; jmag_case_table(action='get') lists them")
+    _STARTING.append(study)
+    try:
+        refused = await _start_cases(study, cases, method, overwrite, model)
+    finally:
+        _STARTING.clear()
+    if refused:
+        return refused
+    job = B.job
+    await asyncio.wait({job["future"]}, timeout=wait_seconds)
+    await asyncio.sleep(0.05)
+    return await _run_cases_status(job)
+
+
+async def _start_cases(study: str, cases: list[int] | None, method: str, overwrite: bool,
+                       model: str | None) -> dict | None:
+    """Start the runner for jmag_run_cases and register the job as B.job; an error envelope when not started."""
     info = await run_op("app_info", 60)
     if not info["ok"]:
         return info
@@ -2325,18 +2880,15 @@ async def jmag_run_cases(study: str, cases: list[int] | None = None, method: str
     loop = asyncio.get_running_loop()
     fut = loop.run_in_executor(None, work)
     job["future"] = fut
-    fut.add_done_callback(lambda f: _finish_job(job, f.result() if not f.exception() else
-                                                {"ok": False, "error": {"message": repr(f.exception())}}))
+    fut.add_done_callback(lambda f: _finish_job(job, _job_response(f)))
     B.job = job
     VERIFY.invalidate(study, model)   # every case gets new results: earlier checks no longer apply
     B._journal("run_cases", {"study": study, "model": model, "cases": cases, "method": method,
                              "overwrite": overwrite}, None)
-    await asyncio.wait({fut}, timeout=wait_seconds)
-    await asyncio.sleep(0.05)
-    return await _run_cases_status(job)
+    return None
 
 
-@mcp.tool()
+@tool(WRITES)
 async def jmag_loss_study(action: str = "create", study: str = "", name: str | None = None,
                           parts: list | None = None, frequency_hz: float | None = None,
                           reference_steps: list[int] | None = None, properties: dict | None = None,
@@ -2369,7 +2921,8 @@ async def jmag_loss_study(action: str = "create", study: str = "", name: str | N
     if action != "create":
         return {"ok": False, "error": {"message": f"unknown action {action!r}", "hint": "create | results"}}
     if not name:
-        return {"ok": False, "error": {"message": "name (of the new loss study) is required"}}
+        return {"ok": False, "error": {"message": "name (of the new loss study) is required",
+                                       "hint": "e.g. name='Load_loss'"}}
     env = await run_op("create_loss_study", 300, study=study, name=name, parts=parts, frequency_hz=frequency_hz,
                        reference_steps=reference_steps, properties=properties, study_properties=study_properties,
                        replace=replace, model=model)
@@ -2384,12 +2937,22 @@ async def jmag_loss_study(action: str = "create", study: str = "", name: str | N
         env["ok"] = False
         env["error"] = r.get("error")
         return env
+    aborted = health.solver_abort_messages(r)
+    if aborted:
+        env.update(ok=False, error={"message": f"the loss solver aborted: {aborted[0]}",
+                                    "hint": "do not use its losses; fix the cause (frequency_hz, reference_steps, core "
+                                            "materials) and create the study again with replace=true"})
+        return env
     res = await run_op("loss_results", 300, study=name, model=model)
     env["result"]["losses"] = res.get("result") if res["ok"] else res.get("error")
+    if not res["ok"]:
+        err = res.get("error") or {}
+        env.update(ok=False, error={"message": f"the loss study ran but its losses could not be read: {err.get('message')}",
+                                    "hint": f"jmag_loss_study(action='results', study={name!r})"})
     return env
 
 
-@mcp.tool()
+@tool(WRITES)
 async def jmag_efficiency_map(action: str = "create", study: str = "", name: str | None = None,
                               settings: dict | None = None, magnet_temperatures: dict | None = None,
                               out_dir: str | None = None, result_types: list[str] | None = None,
@@ -2412,7 +2975,7 @@ async def jmag_efficiency_map(action: str = "create", study: str = "", name: str
     """
     if action == "create":
         if not name:
-            return {"ok": False, "error": {"message": "name is required"}}
+            return {"ok": False, "error": {"message": "name is required", "hint": "name=<new map name>"}}
         return await run_op("efficiency_map_create", 300, study=study, name=name, settings=settings,
                             magnet_temperatures=magnet_temperatures, model=model)
     if action == "results":
@@ -2421,7 +2984,7 @@ async def jmag_efficiency_map(action: str = "create", study: str = "", name: str
     return {"ok": False, "error": {"message": f"unknown action {action!r}", "hint": "create | results"}}
 
 
-@mcp.tool()
+@tool(WRITES)
 async def jmag_winding(study: str, coils: list[dict] | dict, mode: str = "fem_coil", name: str = "Phase",
                        components: dict | None = None, slot_parts: dict | None = None,
                        phase_turns: dict | None = None, slots: int | None = None, poles: int | None = None,
@@ -2449,7 +3012,14 @@ async def jmag_winding(study: str, coils: list[dict] | dict, mode: str = "fem_co
                         force=force, model=model)
 
 
-@mcp.tool()
+def _table_path(path: str) -> str:
+    target = _abs(path)
+    if not target.lower().endswith((".csv", ".txt", ".htm", ".html")):
+        raise ValueError(f"path {target!r} must end with .csv | .txt | .htm")
+    return target
+
+
+@tool(WRITES)
 async def jmag_export_table(study: str, path: str, kind: str = "all_tables", table: str | None = None,
                             result_type: str | None = None, component: str | None = None, steps: str | None = None,
                             axis: str = "Time", filetype: int = 0, case: int | None = None,
@@ -2470,20 +3040,23 @@ async def jmag_export_table(study: str, path: str, kind: str = "all_tables", tab
     busy = _case_busy(case)
     if busy:
         return busy
-    return await run_op("export_table", 1800, study=study, path=str(Path(path).resolve()), kind=kind, table=table,
+    return await run_op("export_table", 1800, study=study, path=_table_path(path), kind=kind, table=table,
                         result_type=result_type, component=component, steps=steps, axis=axis, filetype=filetype,
                         case=case, overwrite=overwrite, force=force, model=model)
 
 
-@mcp.tool()
+@tool(WRITES)
 async def jmag_case_report(study: str, path: str, case: int | None = None, model: str | None = None) -> dict:
     """JMAG's own case report (Study.WriteCaseReport) for the current case or case=k; path e.g. report.html.
     VERIFIED on 23.0: writes <name>.html plus a <name>_images/ folder (~2 s). jmag_make_report builds the
     bridge's own report with verdicts, invariants and plots."""
-    return await run_op("write_case_report", 1800, study=study, path=str(Path(path).resolve()), case=case, model=model)
+    target = _abs(path)
+    if not target.lower().endswith((".html", ".htm")):
+        return _bad_input(ValueError(f"path {target!r} must end with .html"), "e.g. D:/work/report.html")
+    return await run_op("write_case_report", 1800, study=study, path=target, case=case, model=model)
 
 
-@mcp.tool()
+@tool(WRITES)
 async def jmag_optimization_table(study: str, action: str = "get", parameters: list[dict] | None = None,
                                   objectives: list[dict] | None = None, constraints: list[dict] | None = None,
                                   csv_output_path: str | None = None, immediate_csv_output: bool | None = None,
@@ -2511,7 +3084,14 @@ async def jmag_optimization_table(study: str, action: str = "get", parameters: l
                         settings=settings, model=model)
 
 
-@mcp.tool()
+def _as_float(v: Any) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return math.nan
+
+
+@tool(WRITES)
 async def jmag_experiment(kind: str, study: str, params: dict, action: str = "run", model: str | None = None) -> dict:
     """Standard machine tests in one call, on a duplicate of a working Transient study (or a Static study for
     inductance). Everything it changes is read back; the metric math is unit-tested.
@@ -2546,6 +3126,12 @@ async def jmag_experiment(kind: str, study: str, params: dict, action: str = "ru
     """
     from . import experiments
 
+    if action not in ("run", "analyze"):        # a typo must not start a solve
+        return _bad_input(ValueError(f"unknown action {action!r}"), "run | analyze")
+    refused = (_busy() if action == "run" else _solving(study)) or _bad_wait(_as_float(params.get("wait_seconds", 600)))
+    if refused:     # before the study is duplicated
+        return refused
+
     async def call(op: str, timeout: float, **args: Any) -> dict:
         return await run_op(op, timeout, **args)
 
@@ -2577,7 +3163,7 @@ async def jmag_experiment(kind: str, study: str, params: dict, action: str = "ru
 
 # =========================================================================== operating manual (skills)
 
-@mcp.tool(annotations=READ_ONLY)
+@tool(READ_ONLY)
 async def jmag_guide(topic: str | None = None, reference: str | None = None) -> dict:
     """The jmag operating manual (the jmag-* skills): safety rules, feedback ladder, verified JMAG property
     names and the tool map. Pure, no JMAG needed.
@@ -2701,7 +3287,6 @@ async def _serve_stdio() -> None:
 def main(argv: list[str] | None = None) -> None:
     """Console entry (`jmag-mcp`, `python -m jmag_bridge`): MCP server on stdio, or --doctor / --version."""
     import argparse
-    import sys
 
     from . import __version__, doctor
     p = argparse.ArgumentParser(prog="jmag-mcp", description="JMAG Agent Suite MCP server (stdio).")
