@@ -149,10 +149,17 @@ def set_props(obj, values, strict=True):
     string properties), lists (tables) or {"value": x, "unit": "mm"}."""
     names = list(obj.GetPropertyNames() or [])
     report = {}
-    unknown = {}
+    unknown = dict((k, close_matches(k, names)) for k in values if names and k not in names)
+    if unknown and strict:  # before anything is written: a typo must not leave half of the values applied
+        raise OpError("unknown property name(s): %s (nothing was applied)" % ", ".join(sorted(unknown)),
+                      "closest matches: %s. Use jmag_get_properties to list valid names." % json.dumps(unknown),
+                      data={"applied": report})
+    bad = [k for k, v in values.items() if isinstance(v, dict) and not ("unit" in v and "value" in v)]
+    if bad:
+        raise OpError("value of %s is an object without 'value' and 'unit' (nothing was applied)" % ", ".join(bad),
+                      "pass a number, a string, a table [[..], ..] or {\"value\": 5, \"unit\": \"mm\"}")
     for key, val in values.items():
-        if names and key not in names:
-            unknown[key] = close_matches(key, names)
+        if key in unknown:
             continue
         if isinstance(val, dict) and "unit" in val:
             obj.SetValueWithUnit(key, val["value"], val["unit"])
@@ -171,10 +178,6 @@ def set_props(obj, values, strict=True):
         elif got is not None and not isinstance(want, str) and not _num_equal(want, got):
             entry["mismatch"] = True
         report[key] = entry
-    if unknown and strict:
-        raise OpError("unknown property name(s): %s" % ", ".join(sorted(unknown)),
-                      "closest matches: %s. Use jmag_get_properties to list valid names." % json.dumps(unknown),
-                      data={"applied": report})
     if unknown:
         report["_unknown"] = unknown
     return report
@@ -194,6 +197,12 @@ def get_props(obj, names=None, with_help=False):
                 pass
         out.append(row)
     return out
+
+
+def _error_line(messages):
+    """The JMAG message to quote: the last one that calls itself an error, else the last one."""
+    texts = [str(m) for m in messages or []]
+    return ([t for t in texts if "error" in t.lower()] or texts or ["?"])[-1]
 
 
 # --------------------------------------------------------------------------- context
@@ -256,20 +265,36 @@ class Context(object):
         except TypeError as e:
             resp["ok"] = False
             first = (fn.__doc__ or "").strip().split("\n")[0]
+            inner = e.__traceback__ is not None and e.__traceback__.tb_next is not None  # raised inside the op
             resp["error"] = {"type": "BadArguments", "message": str(e),
                              "hint": "check the arguments against the jmag_* tool's description (parameter names "
                                      "and types)" + (" - op %r: %s" % (name, first) if first else "")}
+            if inner:
+                resp["error"]["trace"] = traceback.format_exc()[-1500:]
+            if getattr(e, "jmag_stdout", None):
+                resp["error"]["data"] = {"stdout": e.jmag_stdout}
         except Exception as e:
             resp["ok"] = False
             resp["error"] = {"type": type(e).__name__, "message": str(e), "hint": DEFAULT_HINT,
                              "trace": traceback.format_exc()[-1500:]}
-            if self.pid and not pid_alive(self.pid):
-                resp["error"] = {"type": "JmagCrashed",
-                                 "message": "JMAG-Designer (pid %s) is no longer running - it crashed or was closed during '%s'"
-                                            % (self.pid, name),
-                                 "hint": "jmag_connect launches a new instance; reopen the last saved project. Save before "
-                                         "risky steps (mesh/run of a new setup). jmag_cleanup removes orphaned helpers."}
-                self.app = None
+            if getattr(e, "jmag_stdout", None):  # exec_python: what the code printed before it failed
+                resp["error"]["data"] = {"stdout": e.jmag_stdout}
+            if isinstance(e, KeyError) and name != "exec_python":
+                resp["error"]["hint"] = ("an object in the arguments lacks the key %s; check it against the jmag_* "
+                                         "tool's description" % e)
+        # A dead Designer answers None to everything, so its crash surfaces as a TypeError, as "... not found" or even
+        # as a normal return, not only as an unexpected exception.
+        if live and self.app is not None and self.pid and not pid_alive(self.pid) and name != "connect":
+            during = (resp.get("error") or {}).get("message")
+            resp["ok"] = False
+            resp["error"] = {"type": "JmagCrashed",
+                             "message": "JMAG-Designer (pid %s) is no longer running - it crashed or was closed during '%s'"
+                                        % (self.pid, name),
+                             "hint": "jmag_connect launches a new instance; reopen the last saved project. Save before "
+                                     "risky steps (mesh/run of a new setup). jmag_cleanup removes orphaned helpers."}
+            if during:
+                resp["error"]["data"] = {"during": during}
+            self.app = None
         if (live or self.connected()) and self.connected():
             try:
                 msgs = self.app.GetAllMessages() or []
@@ -280,10 +305,12 @@ class Context(object):
                 if has_err and resp["ok"]:
                     resp["ok"] = False
                     resp["error"] = {"type": "JmagError",
-                                     "message": "JMAG reported an error during this operation: %s" % (new[-1] if new else "?"),
+                                     "message": "JMAG reported an error during this operation: %s" % _error_line(new),
                                      "hint": "partial result attached; inspect jmag_messages"}
-            except Exception:
-                pass
+            except Exception as e:  # say so: without the log an ok=true is unconfirmed
+                resp["jmag"] = {"messages": ["bridge: JMAG's message log could not be read after this operation (%s); "
+                                             "its result is not confirmed error-free" % e],
+                                "error": None, "warning": None}
         return resp
 
     # -- object lookup
@@ -307,8 +334,16 @@ class Context(object):
         """Resolve a study by name/index. Searches all models when model is None."""
         app = self.need_app()
         if ref is None or ref == "":
-            s = app.GetCurrentStudy()
-            return need(s, "current study", "create one with jmag_create_study")
+            s = need(app.GetCurrentStudy(), "current study", "create one with jmag_create_study")
+            if model is None or model == "":
+                return s
+            m = self.model(model)  # the current study may belong to another model: never act on that one
+            if self.model_of(s).GetName() == m.GetName():
+                return s
+            if m.NumStudies() == 1:
+                return m.GetStudy(0)
+            raise OpError("no study given and the current study %r is not in model %r" % (s.GetName(), m.GetName()),
+                          "pass study=<name>; studies: %s" % [m.GetStudy(i).GetName() for i in range(m.NumStudies())])
         if model is not None:
             m = self.model(model)
             s = m.GetStudy(ref)
@@ -325,8 +360,10 @@ class Context(object):
                     hits.append((m, s))
         if not hits:
             raise OpError("study %r not found" % (ref,), "existing: %s" % self.all_studies())
-        if len(hits) > 1 and not isinstance(ref, int):
-            raise OpError("study name %r is ambiguous" % (ref,), "pass model= to disambiguate")
+        if len(hits) > 1:
+            raise OpError("study %s %r is ambiguous: %s" % ("index" if isinstance(ref, int) else "name", ref,
+                                                            ["%s/%s" % (m.GetName(), s.GetName()) for m, s in hits]),
+                          "pass model= to disambiguate")
         return hits[0][1]
 
     def model_of(self, study):
@@ -364,13 +401,14 @@ class Context(object):
 def pid_alive(pid):
     if os.name == "nt":
         import ctypes
-        k32 = ctypes.windll.kernel32
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = ctypes.c_void_p
         h = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
         if not h:
-            return False
+            return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED: it exists (another user's process)
         code = ctypes.c_ulong()
-        k32.GetExitCodeProcess(h, ctypes.byref(code))
-        k32.CloseHandle(h)
+        k32.GetExitCodeProcess(ctypes.c_void_p(h), ctypes.byref(code))
+        k32.CloseHandle(ctypes.c_void_p(h))
         return code.value == 259  # STILL_ACTIVE
     try:
         os.kill(int(pid), 0)
@@ -401,30 +439,71 @@ def part_rows(model):
     return rows
 
 
-def resolve_part(model, ref, app=None):
-    """Part reference: name (str), id (int) or point [x, y(, z)] inside the part."""
+def _part_names(model):
+    return [model.GetPartByIndex(i).GetName() for i in range(model.NumParts())]
+
+
+def resolve_part(model, ref, app=None, names=None):
+    """Part reference: name (str), id (int) or point [x, y(, z)] inside the part -> its unique name.
+
+    JMAG calls downstream take the name, so a name carried by several parts would silently act on the wrong one or
+    on only one of them: refused. names: part names already read (saves one round trip per part)."""
+    names = _part_names(model) if names is None else names
     if isinstance(ref, (list, tuple)):
+        if len(ref) not in (2, 3):
+            raise OpError("point %s must be [x, y] or [x, y, z]" % (list(ref),), "model length unit, inside the part")
         x, y = float(ref[0]), float(ref[1])
         z = float(ref[2]) if len(ref) > 2 else 0.0
         p = model.GetPartByPosition(_APP[0].CreatePoint(x, y, z))
+        if p is None or not p.IsValid():
+            _APP[0].ClearError()
+            raise OpError("no part contains point %s" % (list(ref),),
+                          "use a part's inside_point from jmag_list_parts (centroids of C/L shapes lie outside)")
+        name = p.GetName()
+    elif isinstance(ref, int) and not isinstance(ref, bool):
+        name = need(model.GetPart(ref), "part id %s" % ref, "ids and names: jmag_list_parts").GetName()
+    elif ref in names:
+        name = ref
+    else:
+        raise OpError("part %r not found" % (ref,), "closest: %s" % close_matches(ref, names))
+    if names.count(name) > 1:
+        raise OpError("%d parts are named %r: the reference %r is ambiguous" % (names.count(name), name, ref),
+                      "give them unique names first: jmag_rename_parts accepts part ids and inside points "
+                      "(jmag_list_parts lists both)")
+    return name
+
+
+def resolve_parts(model, refs):
+    refs = [refs] if isinstance(refs, (str, int)) else refs  # "Core" is one part, not the letters C, o, r, e
+    names = _part_names(model)
+    return [resolve_part(model, r, names=names) for r in refs]
+
+
+def _part_object(model, ref):
+    """The Part object of a reference; an id or a point also works when several parts share a name."""
+    objs = [model.GetPartByIndex(i) for i in range(model.NumParts())]
+    if isinstance(ref, (list, tuple)) and len(ref) in (2, 3):
+        xyz = [float(v) for v in ref] + [0.0]
+        p = model.GetPartByPosition(_APP[0].CreatePoint(*xyz[:3]))
         if p is not None and p.IsValid():
-            return p.GetName()
-        _APP[0].ClearError()
-        raise OpError("no part contains point %s" % (list(ref),),
-                      "use a part's inside_point from jmag_list_parts (centroids of C/L shapes lie outside)")
-    names = [model.GetPartByIndex(i).GetName() for i in range(model.NumParts())]
-    if isinstance(ref, int) and not isinstance(ref, bool):
-        p = model.GetPart(ref)
-        need(p, "part id %s" % ref)
-        return p.GetName()
-    if ref in names:
-        return ref
-    raise OpError("part %r not found" % (ref,), "closest: %s" % close_matches(ref, names))
+            return p
+    elif isinstance(ref, int) and not isinstance(ref, bool):
+        for p in objs:
+            if p.ID() == ref:
+                return p
+    else:
+        hits = [p for p in objs if p.GetName() == ref]
+        if len(hits) == 1:
+            return hits[0]
+        if hits:
+            raise OpError("%d parts are named %r" % (len(hits), ref),
+                          "refer to them by id: %s, or by an inside point" % [p.ID() for p in hits])
+    return need(None, "part %r" % (ref,), "closest: %s; jmag_list_parts lists names, ids and inside points"
+                % close_matches(ref, [p.GetName() for p in objs]))
 
 
-def select_parts(cond, model, parts):
-    """Attach parts to a condition/sub-condition and verify the count."""
-    names = [resolve_part(model, p) for p in parts]
+def _select_names(cond, names):
+    """Attach parts (unique names) to a condition/sub-condition and verify the count."""
     cond.ClearParts()
     for n in names:
         sel = cond.GetSelection()
@@ -435,6 +514,11 @@ def select_parts(cond, model, parts):
     if got != len(set(names)):
         raise OpError("condition %r has %s parts selected, expected %s" % (cond.GetName(), got, len(set(names))))
     return names
+
+
+def select_parts(cond, model, parts):
+    """Resolve part references, attach them to a condition/sub-condition and verify the count."""
+    return _select_names(cond, resolve_parts(model, parts))
 
 
 # --------------------------------------------------------------------------- session ops
@@ -462,6 +546,7 @@ def connect(ctx, pid=None, launch=True, visible=True):
     _APP[0] = ctx.app
     if not ctx.connected():
         ctx.app = None
+        ctx.pid = None
         raise OpError("JMAG application handle is not valid after connect", "is a license available? check jmag_dialogs / jmag_screenshot")
     if visible:
         ctx.app.Show()
@@ -497,8 +582,14 @@ def app_info(ctx):
 def quit_app(ctx, save=False):
     """Close JMAG-Designer (optionally saving first)."""
     app = ctx.need_app()
-    if save:
+    if save:  # Quit discards what Save did not write: never quit after a save that did not happen
+        if not app.GetProjectPath():
+            raise OpError("the project has never been saved, so there is no file to save to; JMAG was not closed",
+                          "jmag_save_project(path=...jproj) first, or quit with save=false to discard it")
         app.Save()
+        if app.HasError():
+            raise OpError("saving failed; JMAG was not closed", "read jmag_messages; jmag_save_project(path=...) to "
+                                                                "another folder, or save=false to discard the changes")
     app.Quit()
     ctx.app = None
     ctx.pid = None
@@ -506,6 +597,17 @@ def quit_app(ctx, save=False):
 
 
 # --------------------------------------------------------------------------- project ops
+
+def _same_path(a, b):
+    if not a or not b:
+        return False
+    if os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b)):
+        return True
+    try:  # 8.3 names, links, substituted drives
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
 
 @op()
 def project_new(ctx, path, name=None, overwrite=False):
@@ -519,9 +621,11 @@ def project_new(ctx, path, name=None, overwrite=False):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     app.NewProject(name or os.path.splitext(os.path.basename(path))[0])
     app.SaveAs(path)
-    if not os.path.exists(path):
-        raise OpError("JMAG did not write %s" % path)
-    return {"project_path": app.GetProjectPath()}
+    now = app.GetProjectPath()
+    if not os.path.exists(path) or not _same_path(now, path):  # an old file of that name proves nothing
+        raise OpError("JMAG did not write %s (current project: %r)" % (path, now),
+                      "is the file open in another JMAG or the folder read-only? try another path")
+    return {"project_path": now}
 
 
 @op()
@@ -532,6 +636,9 @@ def project_open(ctx, path):
     if not os.path.isfile(path):
         raise OpError("file not found: %s" % path)
     app.Load(path)
+    if path.lower().endswith(".jproj") and not _same_path(app.GetProjectPath(), path):
+        raise OpError("JMAG did not open %s; the current project is still %r" % (path, app.GetProjectPath()),
+                      "read jmag_messages; the file may be locked by another JMAG, damaged or from a newer version")
     return app_info(ctx)
 
 
@@ -541,8 +648,13 @@ def project_save(ctx, path=None):
     app = ctx.need_app()
     if path:
         path = os.path.abspath(path)
+        if not path.lower().endswith(".jproj"):
+            raise OpError("path must end with .jproj")
         os.makedirs(os.path.dirname(path), exist_ok=True)
         app.SaveAs(path)
+        if not os.path.isfile(path) or not _same_path(app.GetProjectPath(), path):
+            raise OpError("JMAG did not save to %s (current project: %r)" % (path, app.GetProjectPath()),
+                          "read jmag_messages; check that the folder is writable and the file not open elsewhere")
     else:
         if not app.GetProjectPath():
             raise OpError("project has never been saved", "pass path=...jproj")
@@ -633,17 +745,20 @@ def list_parts(ctx, model=None):
 def rename_parts(ctx, renames, model=None):
     """renames: [{"part": name|id|[x,y,(z)], "name": "NewName"}]."""
     m = ctx.model(model)
-    done = []
+    plan = []  # resolve every reference before renaming, so A <-> B swaps and duplicate names hit the right parts
     for r in renames:
-        old = resolve_part(m, r["part"])
-        new = r["name"]
-        p = None
-        for i in range(m.NumParts()):
-            q = m.GetPartByIndex(i)
-            if q.GetName() == old:
-                p = q
-                break
-        need(p, "part %r" % old).SetName(new)
+        new = r.get("name")
+        if not isinstance(new, str) or not new.strip() or "part" not in r:
+            raise OpError("rename %s needs 'part' and a non-empty 'name'" % (r,),
+                          '[{"part": name | id | [x, y], "name": "NewName"}]')
+        p = _part_object(m, r["part"])
+        plan.append((p, p.GetName(), new))
+    done = []
+    for p, old, new in plan:
+        p.SetName(new)
+        if p.GetName() != new:
+            raise OpError("part %r is named %r after renaming it to %r" % (old, p.GetName(), new), READBACK_HINT,
+                          data={"renamed": done})
         done.append({"from": old, "to": new})
     names = [x["name"] for x in part_rows(m)]
     dup = sorted(set(n for n in names if names.count(n) > 1))
@@ -746,9 +861,17 @@ def set_step(ctx, study, steps=None, time_step=None, end_time=None, step_type=No
     s = ctx.study(study, model)
     st = need(s.GetStep(), "step control")
     vals = {}
-    if step_type is None:
-        step_type = 1 if (end_time is not None and time_step is None) else 0
-    vals["StepType"] = step_type
+    if steps is not None and not isinstance(steps, str) and int(steps) < 1:
+        raise OpError("steps must be >= 1, got %r" % (steps,))
+    if step_type is None and time_step is not None and end_time is not None:
+        raise OpError("time_step and end_time cannot both control the steps: JMAG would ignore end_time",
+                      "pass steps + time_step, or steps + end_time")
+    if step_type is None and end_time is not None:
+        step_type = 1
+    elif step_type is None and time_step is not None:
+        step_type = 0
+    if step_type is not None:  # only steps given: keep the step type (and with it the time axis) of the study
+        vals["StepType"] = step_type
     if steps is not None:
         vals["Step"] = steps
     if time_step is not None:
@@ -823,12 +946,17 @@ def set_material(ctx, study, parts, material, properties=None, orientation=None,
     """
     s = ctx.study(study, model)
     m = ctx.model_of(s)
-    names = ctx.material_names()
-    if material not in names:
-        raise OpError("material %r not in library" % material, "closest: %s" % close_matches(material, names))
+    if material not in ctx.material_names():
+        ctx._material_names = None  # it may have been added since (GUI, jmag_exec_python): read the library again
+        names = ctx.material_names()
+        if material not in names:
+            raise OpError("material %r not in library" % material, "closest: %s" % close_matches(material, names))
+    if not parts:
+        raise OpError("parts is empty: nothing to assign %r to" % material, "part names: jmag_list_parts")
+    if orientation:
+        orientation = _check_orientation(orientation)
     done = []
-    for p in parts:
-        pn = resolve_part(m, p)
+    for pn in resolve_parts(m, parts):  # all references resolved before the first assignment
         s.SetMaterialByName(pn, material)
         got = s.GetMaterial(pn)
         gname = got.GetName() if got is not None and got.IsValid() else None
@@ -882,6 +1010,13 @@ def create_material(ctx, name, bh=None, density=None, conductivity=None, loss=No
         raise OpError("a steel needs bh", "bh = [[H A/m, B T], ...]")
     if kind == "magnet" and (not magnet or magnet.get("model") not in ("linear", "nonlinear")):
         raise OpError("a magnet needs magnet={'model': 'linear'|'nonlinear', ...}", "use jmag_create_material")
+    if kind == "magnet":
+        lacking = [k for k in (("br", "mu_r") if magnet["model"] == "linear" else ("bh",)) if not magnet.get(k)]
+        if lacking:
+            raise OpError("a %s magnet needs %s" % (magnet["model"], " and ".join(lacking)),
+                          "linear: br [T] and mu_r; nonlinear: bh = [[H A/m, B T], ...] (demagnetisation curve)")
+    if loss and [k for k in ("Kh", "Ke", "alpha", "beta") if k not in loss]:
+        raise OpError("loss needs Kh, Ke, alpha and beta, got %s" % sorted(loss), "pass all four constants")
     if kind == "magnet" and loss:
         raise OpError("iron-loss constants are for steels", "drop loss for a magnet")
     app = ctx.need_app()
@@ -892,6 +1027,7 @@ def create_material(ctx, name, bh=None, density=None, conductivity=None, loss=No
         lib.DeleteCustomMaterial(name, folder)
         app.ClearError()
     m = need(lib.CreateCustomMaterial(name, folder), "custom material %r" % name)
+    ctx._material_names = None  # from here on it exists, also when a later step fails (retry with overwrite=true)
     um = need(lib.GetUserMaterial(name), "material-editor view of %r" % name)
     if kind == "steel":
         um.SetValue("MagneticPropertyType", MAGNETIC_STEEL)
@@ -951,7 +1087,45 @@ def create_material(ctx, name, bh=None, density=None, conductivity=None, loss=No
     return report
 
 
+ORIENTATION_KEYS = ("pattern", "direction", "origin", "axis", "outward")
+_OUTWARD = {"outward": True, "out": True, "clockwise": True, "true": True, "1": True,
+            "inward": False, "in": False, "counterclockwise": False, "false": False, "0": False}
+
+
+def _check_orientation(o):
+    """Validated copy of an orientation dict; raises before anything is assigned."""
+    if not isinstance(o, dict):
+        raise OpError("orientation must be an object, got %r" % (o,), '{"pattern": "Radial", "outward": true}')
+    unknown = [k for k in o if k not in ORIENTATION_KEYS]
+    if unknown:  # an ignored key is a magnet pointing the wrong way
+        raise OpError("unknown orientation key(s) %s" % unknown, "valid: %s" % ", ".join(ORIENTATION_KEYS))
+    out = {}
+    for key in ("direction", "origin", "axis"):
+        if o.get(key) is None:
+            continue
+        try:
+            vec = [float(v) for v in o[key]]
+        except (TypeError, ValueError):
+            vec = []
+        if len(vec) == 2 and key != "axis":
+            vec = vec + [0.0]
+        if len(vec) != 3 or (key != "origin" and not any(vec)):
+            raise OpError("orientation %s must be [x, y, z]%s, got %r" % (key, "" if key == "origin" else " (not all zero)",
+                                                                          o[key]))
+        out[key] = vec
+    if o.get("outward") is not None:
+        flag = _OUTWARD.get(str(o["outward"]).strip().lower())  # bool("inward") would be True: outward
+        if flag is None:
+            raise OpError("orientation outward must be true or false, got %r" % (o["outward"],),
+                          "true = outward / clockwise, false = inward / counterclockwise")
+        out["outward"] = flag
+    if o.get("pattern"):
+        out["pattern"] = o["pattern"]
+    return out
+
+
 def _orient(ctx, mat, o):
+    o = _check_orientation(o)
     pats = list(mat.GetListPatterns() or [])
     pat = o.get("pattern")
     if pat:
@@ -959,18 +1133,23 @@ def _orient(ctx, mat, o):
             raise OpError("orientation pattern %r invalid" % pat, "valid: %s" % pats)
         mat.SetPattern(pat)
     if "direction" in o:
-        mat.SetDirectionXYZ(*[float(v) for v in o["direction"]])
+        mat.SetDirectionXYZ(*o["direction"])
     if "origin" in o:
-        mat.SetOriginXYZ(*[float(v) for v in o["origin"]])
+        mat.SetOriginXYZ(*o["origin"])
     if "axis" in o:
-        mat.SetAxisXYZ(*[float(v) for v in o["axis"]])
+        mat.SetAxisXYZ(*o["axis"])
     if "outward" in o:  # Radial / circular patterns: True = outward (or clockwise), False = inward
-        mat.SetOrientation(bool(o["outward"]))
+        mat.SetOrientation(o["outward"])
     out = {"pattern": mat.GetPattern(), "valid_patterns": pats}
+    if pat and out["pattern"] != pat:
+        raise OpError("magnetisation pattern reads back as %r, expected %r" % (out["pattern"], pat),
+                      "is the material a magnet? valid patterns: %s" % pats)
     try:
         out["outward"] = bool(mat.GetOrientation())
     except Exception:
         pass
+    if "outward" in o and out.get("outward", o["outward"]) != o["outward"]:
+        out["mismatch"] = True
     return out
 
 
@@ -984,7 +1163,7 @@ def suppress_parts(ctx, parts, suppress=True, study=None, model=None):
     else:
         m = ctx.model(model)
         target = m
-    names = [resolve_part(m, p) for p in parts]
+    names = resolve_parts(m, parts)
     for n in names:
         target.SuppressPart(n, 1 if suppress else 0)
     state = dict((n, bool(target.IsPartSuppressed(n))) for n in names)
@@ -1040,6 +1219,22 @@ def _cond_summary(s, c):
     return row
 
 
+def _drop_failed(s, name, replaced, err):
+    """Remove a condition whose set-up failed, so a retry does not meet a half-configured one of that name."""
+    note = "; the unfinished condition was removed"
+    try:
+        s.DeleteCondition(name)
+        if _find_condition(s, name) is not None:
+            note = "; the unfinished condition %r is still in the study: delete it before retrying" % name
+    except Exception:
+        note = "; the unfinished condition %r may still be in the study: check jmag_list_conditions" % name
+    if replaced:
+        note += " (the previous condition of that name had already been replaced)"
+    if isinstance(err, OpError):
+        err.message += note
+        err.args = (err.message,)
+
+
 @op()
 def add_condition(ctx, study, condition_type, name, parts=None, properties=None, replace=False, model=None):
     """Generic condition: Torque, Force, RotationMotion, RotationPeriodicBoundary, EddyCurrent, ..."""
@@ -1050,10 +1245,22 @@ def add_condition(ctx, study, condition_type, name, parts=None, properties=None,
     if old is not None:
         if not replace:
             raise OpError("condition %r already exists" % name, "pass replace=true")
+        if properties and old.GetScriptTypeName() == condition_type:  # catch a typo while the old one still exists
+            known = list(old.GetPropertyNames() or [])
+            bad = [k for k in properties if known and k not in known]
+            if bad:
+                raise OpError("unknown property name(s): %s (condition %r was left as it is)" % (", ".join(bad), name),
+                              "closest matches: %s" % json.dumps(dict((k, close_matches(k, known)) for k in bad)))
+    names = resolve_parts(m, parts) if parts else []  # before anything is deleted or created
+    if old is not None:
         s.DeleteCondition(name)
     c = need(s.CreateCondition(condition_type, name), "new %s condition" % condition_type)
-    applied = set_props(c, properties) if properties else {}
-    sel = select_parts(c, m, parts) if parts else []
+    try:
+        applied = set_props(c, properties) if properties else {}
+        sel = _select_names(c, names) if names else []
+    except Exception as e:
+        _drop_failed(s, name, old is not None, e)
+        raise
     return {"condition": _cond_summary(s, c), "applied": applied, "parts": sel}
 
 
@@ -1073,31 +1280,62 @@ def _fem_group(ctx, study, ctype, subtype, name, component, sides, comp_props, r
     comp = s.GetCircuit().GetComponent(component)
     need(comp, "circuit component %r" % component,
          "components: %s" % _comp_names(s.GetCircuit()))
+    old = _find_condition(s, name)
+    if old is not None and not replace:
+        raise OpError("condition %r already exists" % name, "pass replace=true")
+    plan = _resolve_sides(m, name, sides)  # every part and direction is valid before anything changes
     if comp_props:
         set_props(comp, comp_props)
-    old = _find_condition(s, name)
     if old is not None:
-        if not replace:
-            raise OpError("condition %r already exists" % name, "pass replace=true")
         s.DeleteCondition(name)
     c = need(s.CreateCondition(ctype, name), ctype)
+    try:
+        _fill_group(c, subtype, component, plan, m.GetDimension())
+    except Exception as e:
+        _drop_failed(s, name, old is not None, e)
+        raise
+    return {"condition": _cond_summary(s, c), "component": {"name": component, "properties": get_props(comp)}}
+
+
+def _resolve_sides(m, name, sides):
+    if not isinstance(sides, (list, tuple)) or not sides:
+        raise OpError("%r has no sides: the coil would link no flux" % name,
+                      '[{"parts": ["U+"], "direction": "up"}, {"parts": ["U-"], "direction": "down"}]')
+    names = _part_names(m)
+    plan, owner = [], {}
+    for k, side in enumerate(sides):
+        if not isinstance(side, dict) or not side.get("parts") or isinstance(side["parts"], str):
+            raise OpError("side %d of %r needs a non-empty 'parts' list, got %r" % (k, name, side),
+                          '{"parts": ["U+"], "direction": "up"}')
+        flag = direction_flag(side.get("direction", "up"))
+        got = [resolve_part(m, p, names=names) for p in side["parts"]]
+        for p in got:
+            if owner.setdefault(p, k) != k:
+                raise OpError("part %r is on sides %d and %d of %r" % (p, owner[p], k, name),
+                              "a part carries one side; draw separate parts for the go and return conductors")
+        auto = "%s%s%d" % (name, "+" if flag == 0 else "-", k + 1)
+        plan.append({"parts": got, "flag": flag, "name": side.get("name") or auto, "properties": side.get("properties")})
+    return plan
+
+
+def _fill_group(c, subtype, component, plan, dim):
     c.SetLink(component)
     if c.GetLink() != component:
         raise OpError("link readback %r != %r" % (c.GetLink(), component), READBACK_HINT)
-    dim = m.GetDimension()
-    for k, side in enumerate(sides):
-        auto = "%s%s%d" % (name, "+" if direction_flag(side.get("direction", "up")) == 0 else "-", k + 1)
-        sc = c.GetSubCondition(k) if k < c.NumSubConditions() else c.CreateSubCondition(subtype, side.get("name") or auto)
+    for k, side in enumerate(plan):
+        sc = c.GetSubCondition(k) if k < c.NumSubConditions() else c.CreateSubCondition(subtype, side["name"])
         need(sc, "sub-condition %d" % k)
-        sc.SetName(side.get("name") or auto)
-        select_parts(sc, m, side["parts"])
+        sc.SetName(side["name"])
+        _select_names(sc, side["parts"])
         if dim == 2:
-            sc.SetValue("Direction2D", direction_flag(side.get("direction", "up")))
-        if side.get("properties"):
+            got = set_props(sc, {"Direction2D": side["flag"]})["Direction2D"]
+            if got.get("mismatch"):  # a reversed coil side solves without complaint and gives wrong flux and torque
+                raise OpError("current direction of side %r reads back as %s, expected %s"
+                              % (side["name"], got["read"], side["flag"]), READBACK_HINT)
+        if side["properties"]:
             set_props(sc, side["properties"])
-    while c.NumSubConditions() > len(sides):
+    while c.NumSubConditions() > len(plan):
         c.RemoveSubCondition(c.NumSubConditions() - 1)
-    return {"condition": _cond_summary(s, c), "component": {"name": component, "properties": get_props(comp)}}
 
 
 @op()
@@ -1153,6 +1391,32 @@ def _comp_names(c):
     return [c.GetComponent(i).GetName() for i in range(c.NumComponents())]
 
 
+def _check_function(f):
+    """Validate a source function before any circuit component is created."""
+    if not isinstance(f, dict):
+        raise OpError("function/source must be an object, got %r" % (f,),
+                      '{"type": "sin", "amplitude": 10, "frequency": 50, "phase": 0}')
+    kind = str(f.get("type", "sin")).lower()
+    if kind not in ("constant", "sin", "sine", "sinusoidal"):
+        raise OpError("unsupported function type %r" % kind, "use 'constant' or 'sin' here; tables via set_properties")
+    lacking = [k for k in (("amplitude",) if kind == "constant" else ("amplitude", "frequency")) if f.get(k) is None]
+    if lacking:
+        raise OpError("a %r function needs %s" % (kind, " and ".join(lacking)),
+                      "amplitude = peak value (A or V), frequency in Hz, phase in deg (default 0)")
+    return kind
+
+
+def _grid(v, what):
+    """Circuit grid coordinate; int() would silently move 1.5 to 1, i.e. off its terminal."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        f = 0.5
+    if f != math.floor(f):
+        raise OpError("%s must be an integer grid coordinate, got %r" % (what, v))
+    return int(f)
+
+
 def _function(app, f):
     kind = str(f.get("type", "sin")).lower()
     ff = app.FunctionFactory()
@@ -1182,6 +1446,23 @@ def circuit_add(ctx, study, components=None, wires=None, model=None):
     """Add components [{"type","name","x","y","angle"?,"properties"?,"function"?}] and wires [[x1,y1,x2,y2]]."""
     s = ctx.study(study, model)
     app = ctx.need_app()
+    taken = _comp_names(s.GetCircuit()) if s.HasCircuit() else []
+    for i, comp in enumerate(components or []):  # validate the whole request before creating anything
+        if not comp.get("type"):
+            raise OpError("component %d has no type" % i, "known: %s" % sorted(TERMINALS))
+        name = "Ground" if comp["type"] == "Ground" else comp.get("name") or comp["type"]
+        if name in taken and comp["type"] != "Ground":
+            raise OpError("component %r already exists" % name, "pass a unique name=; existing: %s" % taken)
+        taken.append(name)
+        for axis in ("x", "y"):
+            _grid(comp.get(axis), "%s of component %r" % (axis, name))
+        if comp.get("function"):
+            _check_function(comp["function"])
+    for w in wires or []:
+        if not isinstance(w, (list, tuple)) or len(w) != 4:
+            raise OpError("wire %r must be [x1, y1, x2, y2]" % (w,), "endpoints are terminal points on the grid")
+        for v in w:
+            _grid(v, "wire %s" % (list(w),))
     c = _get_circuit(s)
     added = []
     for comp in components or []:
@@ -1218,6 +1499,24 @@ def circuit_add(ctx, study, components=None, wires=None, model=None):
     return {"added": added, "wires": wired, "components": _comp_names(c)}
 
 
+def _check_quick(topology, coils, source):
+    need_n = {"current_source": 1, "voltage_source": 1, "three_phase_current": 3, "three_phase_voltage": 3}.get(topology)
+    if need_n is None:
+        raise OpError("unknown topology %r" % topology,
+                      "current_source | voltage_source | three_phase_current | three_phase_voltage")
+    if len(coils or []) != need_n:
+        raise OpError("%s takes exactly %s" % (topology, "one coil" if need_n == 1 else "three coils (U, V, W)"),
+                      '[{"name": "CoilU", "turns": 24, "resistance": 0.05}, ...]')
+    names = [str(x.get("name") or "") if isinstance(x, dict) else "" for x in coils]
+    if "" in names or len(set(names)) != len(names) or set(names) & set(("Source", "Source3Ph", "Ground")):
+        raise OpError("every coil needs its own name, got %s" % names, "'Source', 'Source3Ph' and 'Ground' are taken")
+    kind = _check_function(source)
+    if need_n == 3 and kind == "constant":
+        raise OpError("a 3-phase source is sinusoidal; type 'constant' would be ignored",
+                      "pass type='sin' with a frequency, or build DC phase currents with jmag_circuit_add "
+                      "(one CurrentSource with a constant function per phase)")
+
+
 @op()
 def circuit_quick(ctx, study, topology, coils, source, probe=True, model=None):
     """Standard circuits with calibrated layout.
@@ -1232,6 +1531,7 @@ def circuit_quick(ctx, study, topology, coils, source, probe=True, model=None):
     c = _get_circuit(s)
     if c.NumComponents() > 0:
         raise OpError("circuit already has components: %s" % _comp_names(c), "delete the study circuit or use circuit_add")
+    _check_quick(topology, coils, source)  # a failure half-way would leave a circuit this op then refuses
 
     def mk(ctype, name, x, y):
         if ctype == "Ground":
@@ -1316,8 +1616,7 @@ def circuit_image(ctx, study, path, width=1600, height=1000, model=None):
     s = ctx.study(study, model)
     if not s.HasCircuit():
         raise OpError("study has no circuit", NO_CIRCUIT_HINT)
-    path = os.path.abspath(path)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    path = _fresh_file(path)
     s.GetCircuit().ExportImageWithSize(path, int(width), int(height))
     if not os.path.isfile(path):
         raise OpError("image was not written")
@@ -1350,9 +1649,14 @@ def mesh_size(ctx, study, parts, size, name=None, model=None):
     ctype = "Part" if "Part" in types else None
     if ctype is None:
         raise OpError("no 'Part' mesh condition type", "available: %s" % types)
+    if not isinstance(size, str) and not float(size) > 0:
+        raise OpError("size must be a positive length in the model unit, got %r" % (size,))
+    if not parts:
+        raise OpError("parts is empty: the mesh size would apply to nothing", "part names: jmag_list_parts")
+    names = resolve_parts(m, parts)  # before the condition exists
     cond = need(mc.CreateCondition(ctype, name or "size_%s" % "_".join(str(p) for p in parts)), "mesh size condition")
     applied = set_props(cond, {"Size": size})
-    sel = select_parts(cond, m, parts)
+    sel = _select_names(cond, names)
     return {"applied": applied, "parts": sel}
 
 
@@ -1390,14 +1694,15 @@ def calc_folder(ctx, study, model=None):
 def run(ctx, study, overwrite=True, model=None):
     """Solve the current case in the foreground (blocking). Returns report + result status."""
     s = ctx.study(study, model)
+    if ctx.app.HasRunningProcess():  # first: a refused run must not have deleted anything
+        raise OpError("JMAG is already running an analysis", "wait or cancel it (jmag_cancel_run)")
     if s.HasResult():
         if not overwrite:
             raise OpError("study already has results", "pass overwrite=true to delete and re-run")
-        s.DeleteResult()
+        s.DeleteResultCurrentCase()  # not DeleteResult(): that one deletes the results of ALL cases
         if s.HasResult():
-            raise OpError("could not delete existing results")
-    if ctx.app.HasRunningProcess():
-        raise OpError("JMAG is already running an analysis", "wait or cancel it (jmag_cancel_run)")
+            raise OpError("could not delete existing results", "close result views or other programs that hold the "
+                                                               "result files, or run a copy (jmag_duplicate_study)")
     t0 = time.time()
     s.Run()
     took = round(time.time() - t0, 2)
@@ -1445,13 +1750,16 @@ class _CaseScope(object):
     def __enter__(self):
         if self.case is None:
             return self
-        c = _check_case(self.s, self.case)
+        c = self.case = _check_case(self.s, self.case)
         if self.ctx.app.HasRunningProcess():
             raise OpError("JMAG is running a solve; switching the current case now could disturb it",
                           "read per-case results after jmag_run_status reports finished")
         self.prev = self.s.GetCurrentCase()
         if self.prev != c:
             self.s.SetCurrentCase(c)
+            if self.s.GetCurrentCase() != c:  # else the results of another case would be returned as this one's
+                raise OpError("JMAG did not switch to case %d (current: %s)" % (c, self.s.GetCurrentCase()),
+                              "is the case active? jmag_case_table(action='get')")
         return self
 
     def __exit__(self, *exc):
@@ -1515,10 +1823,25 @@ def get_result(ctx, study, table, columns=None, case=None, model=None):
     return out
 
 
+def _unique(names, fmt):
+    """Make repeated names distinct: a, a -> a, a (2)."""
+    out = []
+    for n in names:
+        k, label = 2, n
+        while label in out:
+            label = n + fmt % k
+            k += 1
+        out.append(label)
+    return out
+
+
 def _read_table(s, table, columns=None):
     d, meta = _table_data(s, table)
-    all_cols = [d.GetColName(j) for j in range(d.GetCols())]
-    cols = columns or all_cols
+    # Two columns can carry the same name; keyed by name alone the later one would overwrite the earlier one.
+    raw_cols = [d.GetColName(j) for j in range(d.GetCols())]
+    all_cols = _unique(raw_cols, " (%d)")
+    ref = dict((label, j if raw_cols.count(raw_cols[j]) > 1 else raw_cols[j]) for j, label in enumerate(all_cols))
+    cols = [columns] if isinstance(columns, str) else columns or all_cols
     missing = [c for c in cols if c not in all_cols]
     if missing:
         raise OpError("columns %s not in table" % missing, "columns: %s" % all_cols)
@@ -1531,7 +1854,7 @@ def _read_table(s, table, columns=None):
     x = [d.GetTime(k) for k in range(n)] if time_unit else [d.GetStep(k) for k in range(n)]
     data = {}
     for cname in cols:
-        data[cname] = [d.GetValue(k, cname) for k in range(n)]
+        data[cname] = [d.GetValue(k, ref[cname]) for k in range(n)]
     try:
         unit = d.GetValueUnit()
     except Exception:
@@ -1552,21 +1875,43 @@ def export_results(ctx, study, out_dir, tables=None, model=None):
     out_dir = os.path.abspath(out_dir)
     os.makedirs(out_dir, exist_ok=True)
     _, rows = _tables(s)
+    tables = [tables] if isinstance(tables, str) else tables
+    missing = [x for x in tables or [] if x not in [r["name"] for r in rows] + [r["title"] for r in rows]]
+    if missing:
+        raise OpError("result table(s) %s not found; nothing was written" % missing,
+                      "tables: %s" % [r["name"] for r in rows])
     written = []
+    used = []
     for r in rows:
         if tables and r["name"] not in tables and r["title"] not in tables:
             continue
         res = get_result(ctx, study, r["index"], None, model=model)
         safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", r["name"]).strip("_") or "table%d" % r["index"]
+        if safe.lower() in used:  # same name, or names that differ only in characters dropped above
+            safe = "%s_table%d" % (safe, r["index"])
+        used.append(safe.lower())
         path = os.path.join(out_dir, "%s__%s.csv" % (re.sub(r"[^A-Za-z0-9_.-]+", "_", s.GetName()), safe))
         cols = list(res["columns"].keys())
         with io.open(path, "w", encoding="utf-8", newline="") as f:
             xh = "%s[%s]" % (res["x_name"], res["x_unit"]) if res["x_unit"] else res["x_name"]
-            f.write(",".join([xh] + ['"%s[%s]"' % (c, res["unit"]) for c in cols]) + "\n")
+            f.write(",".join([xh] + ['"%s[%s]"' % (c.replace('"', '""'), res["unit"]) for c in cols]) + "\n")
             for k in range(len(res["x"])):
                 f.write(",".join([repr(res["x"][k])] + [repr(res["columns"][c][k]) for c in cols]) + "\n")
         written.append({"table": r["title"], "path": path, "rows": len(res["x"])})
     return {"written": written, "out_dir": out_dir}
+
+
+def _fresh_file(path):
+    """Absolute output path with its folder created and an older file removed: afterwards, a file at `path` proves
+    that JMAG wrote it (a failed export would otherwise pass off the previous image as the new one)."""
+    path = os.path.abspath(path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if os.path.isfile(path):
+        try:
+            os.remove(path)
+        except OSError as e:
+            raise OpError("cannot replace %s: %s" % (path, e), "close the program showing it or pass another path")
+    return path
 
 
 @op()
@@ -1612,8 +1957,7 @@ def contour_image(ctx, study, path, result_type="MagneticFluxDensity", component
     else:
         v.Iso()
     v.Fit()
-    path = os.path.abspath(path)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    path = _fresh_file(path)
     app.ExportImageWithSize(path, int(width), int(height))
     if not os.path.isfile(path):
         raise OpError("image was not written")
@@ -1639,11 +1983,12 @@ def model_image(ctx, path, width=1400, height=1000, show_mesh=False, model=None)
     else:
         v.ShowModel()
     v.Fit()
-    path = os.path.abspath(path)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    path = _fresh_file(path)
     app.ExportImageWithSize(path, int(width), int(height))
     if show_mesh:
         v.ShowModel()      # leave the view as found: later contour images must not carry the mesh
+    if not os.path.isfile(path):
+        raise OpError("image was not written", "read jmag_messages; jmag_screenshot captures the window instead")
     return {"path": path}
 
 
@@ -2073,6 +2418,9 @@ def case_table_set(ctx, study, add_parameters=None, cases=None, set_cases=None, 
     return out
 
 
+STALE_HINT = "close result views or other programs that hold the result files, then run again"
+
+
 def _calc_folder_of(s):
     try:
         return s.GetReport().GetCalculationFolder()
@@ -2118,7 +2466,9 @@ def run_cases(ctx, study, cases=None, overwrite=True, method="loop", progress_fi
     s = ctx.study(study, model)
     t = _dt(s)
     n = t.NumCases()
-    sel = list(range(n)) if cases is None else [int(c) for c in cases]
+    sel = list(range(n)) if cases is None else sorted(set(int(c) for c in cases), key=[int(c) for c in cases].index)
+    if not sel:
+        raise OpError("cases is empty: nothing to run", "omit cases to run all of them, or pass e.g. cases=[0, 2]")
     bad = [c for c in sel if c < 0 or c >= n]
     if bad:
         raise OpError("case(s) %s out of range; study has %d case(s) (0..%d)" % (bad, n, n - 1))
@@ -2152,6 +2502,9 @@ def run_cases(ctx, study, cases=None, overwrite=True, method="loop", progress_fi
                 t.SetActive(c, 1 if c in sel else 0)
             for c in has:
                 s.DeleteResultCase(c)
+            stale = [c for c in has if s.CaseHasResult(c)]
+            if stale:  # they would be reported as solved by this run
+                raise OpError("could not delete the existing results of case(s) %s" % stale, STALE_HINT)
             state["folder"] = _calc_folder_of(s)
             _write_progress(progress_file, state)
             s.RunAllCases()
@@ -2173,11 +2526,18 @@ def run_cases(ctx, study, cases=None, overwrite=True, method="loop", progress_fi
                     rows.append({"case": c, "state": "cancelled"})
                     continue
                 s.SetCurrentCase(c)
+                if s.GetCurrentCase() != c:  # Run() would solve another case
+                    rows.append({"case": c, "state": "failed", "reason": "JMAG did not switch to this case; not solved"})
+                    continue
                 if s.CaseHasResult(c):
                     if not overwrite:
                         rows.append({"case": c, "state": "skipped", "reason": "has results (overwrite=false)"})
                         continue
                     s.DeleteResultCurrentCase()
+                    if s.CaseHasResult(c):  # a failed solve would pass the old results off as new ones
+                        rows.append({"case": c, "state": "failed", "reason": "the existing results could not be "
+                                                                             "deleted; not solved. " + STALE_HINT})
+                        continue
                 folder = _calc_folder_of(s)
                 state.update(current_case=c, index=k, folder=folder)
                 _write_progress(progress_file, state)
@@ -2458,6 +2818,7 @@ def efficiency_map_results(ctx, study, name=None, out_dir=None, result_types=Non
         for rtype in wanted:
             safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(rtype)).strip("_")
             p = os.path.join(out_dir, "%s__%s.csv" % (re.sub(r"[^A-Za-z0-9_.-]+", "_", name), safe))
+            _fresh_file(p)
             plot.ExportData(rtype, p)
             row = {"type": rtype, "csv": p, "written": os.path.isfile(p)}
             if image:
@@ -2574,6 +2935,7 @@ def winding_apply(ctx, study, coils, mode="fem_coil", name="Phase", components=N
                 raise OpError("condition %r already exists" % cname, "pass replace=true")
             sides = [{"parts": groups[ph][d], "direction": d} for d in ("up", "down") if groups[ph][d]]
             plan.append((ph, comp, n_turns, sides))
+        resolve_parts(ctx.model_of(s), list(owner))  # a missing part of phase W must not leave U and V created
         out = {"mode": mode, "phases": {}}
         for ph, comp, n_turns, sides in plan:
             res = _fem_group(ctx, study, "FEMCoil", "FEMCoilData", "%s%s" % (name, ph), comp, sides,
@@ -2707,6 +3069,14 @@ def export_table(ctx, study, path, kind="all_tables", table=None, result_type=No
     return {"path": path, "kind": kind, "bytes": os.path.getsize(path), "returned": ok, "head": head}
 
 
+def _stamp(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
 @op()
 def write_case_report(ctx, study, path, case=None, model=None):
     """Study.WriteCaseReport(path): JMAG's case report (HTML/CSV by extension)."""
@@ -2714,10 +3084,11 @@ def write_case_report(ctx, study, path, case=None, model=None):
     path = os.path.abspath(path)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     before = set(os.listdir(os.path.dirname(path)))
+    old = _stamp(path)
     with _CaseScope(ctx, s, case):
         ok = s.WriteCaseReport(path)
     new = sorted(set(os.listdir(os.path.dirname(path))) - before)
-    if not os.path.exists(path) and not new:
+    if not new and _stamp(path) == old:  # missing, or only the file of an earlier call
         raise OpError("no report was written (WriteCaseReport returned %r)" % ok, "check jmag_messages")
     return {"path": path, "returned": ok, "exists": os.path.exists(path), "new_files": new[:50],
             "bytes": os.path.getsize(path) if os.path.isfile(path) else None}
@@ -2883,7 +3254,7 @@ def experiment_setup(ctx, study, zero_current=False, current_peak=None, phase_u_
                 rep[src.GetName()] = set_props(src, vals)
             else:
                 amp = 0.0 if zero_current else current_peak
-                f = {"type": "sin", "amplitude": float(amp), "frequency": float(frequency or 50.0),
+                f = {"type": "sin", "amplitude": float(amp), "frequency": 50.0 if frequency is None else float(frequency),
                      "phase": float(phase_u_deg or 0.0)}
                 src.SetFunction(_function(ctx.need_app(), f))
                 rep[src.GetName()] = {"function": f, "read": "functions have no read-back in the API"}
@@ -2906,6 +3277,17 @@ def exec_python(ctx, code):
     g = {"app": ctx.app, "designer": ctx.designer, "ctx": ctx, "result": None, "OpError": OpError}
     try:
         exec(compile(code, "<jmag_exec>", "exec"), g)
+    except SystemExit as e:  # sys.exit() in a pasted script must end the script, not the worker process
+        if e.code not in (None, 0):
+            raise OpError("the code called sys.exit(%r)" % (e.code,), "see error.data.stdout for what it printed",
+                          data={"stdout": buf.getvalue()[-20000:]})
+    except OpError as e:
+        if e.data is None:
+            e.data = {"stdout": buf.getvalue()[-20000:]}
+        raise
+    except Exception as e:
+        e.jmag_stdout = buf.getvalue()[-20000:]
+        raise
     finally:
         sys.stdout = old
     return {"result": g.get("result"), "stdout": buf.getvalue()[-20000:]}

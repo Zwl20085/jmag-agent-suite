@@ -79,12 +79,14 @@ def state_dir() -> Path:
 def load_state() -> dict:
     f = state_dir() / "state.json"
     try:
-        return json.loads(f.read_text())
+        st = json.loads(f.read_text())
     except (OSError, ValueError):
         return {}
+    return st if isinstance(st, dict) else {}
 
 
 def save_state(**kw) -> None:
-    st = load_state()
-    st.update(kw)
-    (state_dir() / "state.json").write_text(json.dumps(st, indent=2))
+    st = {**load_state(), **kw}
+    tmp = state_dir() / f"state.json.{os.getpid()}.tmp"  # replaced in one step: another server may read it right now
+    tmp.write_text(json.dumps(st, indent=2))
+    os.replace(tmp, state_dir() / "state.json")
