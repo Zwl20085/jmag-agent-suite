@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import io
 import math
+import threading
 from typing import Sequence
 
 from . import fielddata, health
@@ -81,12 +83,22 @@ def _rc() -> dict:
     }
 
 
+_PYPLOT_LOCK = threading.RLock()  # pyplot's figure list and rcParams are global; the server plots in worker threads
+
+
 @contextlib.contextmanager
 def _style():
-    """Yield pyplot with the house style active; rcParams are restored on exit."""
+    """Yield pyplot with the house style active; rcParams are restored and figures opened inside (also those of a plot
+    that raised) are closed on exit."""
     plt = _plt()
-    with plt.rc_context(_rc()):
-        yield plt
+    with _PYPLOT_LOCK:
+        before = set(plt.get_fignums())
+        try:
+            with plt.rc_context(_rc()):
+                yield plt
+        finally:
+            for num in set(plt.get_fignums()) - before:
+                plt.close(num)
 
 
 def _color(i: int) -> str:
@@ -130,19 +142,59 @@ def _legend_above(ax, n: int) -> None:
               handlelength=1.4, fontsize=8)
 
 
+def _decode_csv(raw: bytes) -> str:
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return raw.decode("utf-16")
+    for enc in ("utf-8-sig", "cp1252"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("latin-1")
+
+
+def _csv_number(cell: str, decimal_comma: bool) -> float | None:
+    """The number in a cell, NaN for an empty cell, None for text."""
+    c = cell.strip()
+    if not c:
+        return math.nan
+    try:
+        return float(c.replace(",", ".") if decimal_comma else c)
+    except ValueError:
+        return None
+
+
 def load_csv(path: str) -> dict:
     """Read a CSV (first column = x, the rest = numeric series; header row required).
 
-    Returns {"x_name", "x", "columns": {name: [...]}}. Works with jmag_export_results files.
+    Returns {"x_name", "x", "columns": {name: [...]}}. Works with jmag_export_results files, with JMAG's own tables
+    (title rows above the header are skipped) and with ';' or tab separated files, where a comma is the decimal sign.
+    Empty cells become NaN; text cells, ragged rows and repeated column names raise ValueError with the line number.
     """
-    with open(path, newline="", encoding="utf-8-sig") as f:
-        rows = list(csv.reader(f))
+    with open(path, "rb") as f:
+        text = _decode_csv(f.read())
+    delim = next((d for d in ("\t", ";") if sum(d in ln for ln in text.splitlines()) >= 2), ",")
+    rd = csv.reader(io.StringIO(text, newline=""), delimiter=delim)
+    rows = [(rd.line_num, r) for r in rd if any(c.strip() for c in r)]
     if len(rows) < 2:
         raise ValueError(f"{path}: needs a header row and at least one data row")
-    head = [h.strip() for h in rows[0]]
-    data = [[float(v) for v in r] for r in rows[1:] if r and any(c.strip() for c in r)]
-    cols = {head[j]: [r[j] for r in data] for j in range(1, len(head))}
-    return {"x_name": head[0], "x": [r[0] for r in data], "columns": cols}
+    nums = [[_csv_number(c, delim != ",") for c in r] for _, r in rows]
+    # the header is the last row before the data; everything above it must be text (title rows)
+    first = next((k for k, r in enumerate(nums) if k > 0 and r[0] is not None and math.isfinite(r[0])), None)
+    if first is None or None not in nums[first - 1] or any(v is not None and math.isfinite(v) for r in nums[:first - 1] for v in r):
+        raise ValueError(f"{path}: no header row followed by numeric data")
+    head = [h.strip() for h in rows[first - 1][1]]
+    if len(set(head)) != len(head):
+        raise ValueError(f"{path}: repeated column names {sorted({h for h in head if head.count(h) > 1})}")
+    for (line, r), vals in zip(rows[first:], nums[first:]):
+        if len(r) != len(head):
+            raise ValueError(f"{path}, line {line}: {len(r)} cells but the header has {len(head)}"
+                             + (" (decimal comma in a comma-separated file?)" if delim == "," and len(r) > len(head) else ""))
+        if None in vals or not math.isfinite(vals[0]):
+            raise ValueError(f"{path}, line {line}: not numeric: {r}")
+    data = nums[first:]
+    return {"x_name": head[0], "x": [r[0] for r in data],
+            "columns": {head[j]: [r[j] for r in data] for j in range(1, len(head))}}
 
 
 # ----------------------------------------------------------------------------------------------- line charts
@@ -156,7 +208,13 @@ def waveform(x: Sequence[float], series: dict, path: str, title: str | None = No
     with _style() as plt:
         fig, ax = _figure(plt)
         for i, (name, ys) in enumerate(series.items()):
-            st = health.waveform_stats(ys)
+            ys = [math.nan if v is None else v for v in ys]
+            fin = [v for v in ys if math.isfinite(v)]
+            if not fin:
+                raise ValueError(f"series {name!r} has no finite values")
+            st = health.waveform_stats(fin)
+            if len(fin) < len(ys):
+                st["missing_points"] = len(ys) - len(fin)
             c = _color(i)
             span = st["max"] - st["min"]
             mean = st["mean"] if abs(st["mean"]) > 1e-9 * max(st["rms"], 1e-300) else 0.0  # float noise -> 0
@@ -181,9 +239,9 @@ def _top_harmonics(amps: Sequence[float], k: int = 2) -> list[int]:
 
 
 def fft(series: dict, path: str, x: Sequence[float] | None = None, electrical_frequency_hz: float | None = None,
-        orders: int = 15, title: str | None = None) -> dict:
+        orders: int = 15, title: str | None = None, y_label: str = "") -> dict:
     """Harmonic bar chart. The samples must span exactly one period (endpoint excluded); with x and
-    electrical_frequency_hz the last electrical period is cut out first (uniform steps assumed).
+    electrical_frequency_hz the last electrical period is cut out first.
     The fundamental and the two largest harmonics of the first series are labelled (order: amplitude)."""
     if not series:
         raise ValueError("no data series given")
@@ -199,9 +257,9 @@ def fft(series: dict, path: str, x: Sequence[float] | None = None, electrical_fr
             y = list(ys)
             if x is not None and electrical_frequency_hz:
                 _, y = health.last_period(x, y, 1.0 / electrical_frequency_hz)
-            h = health.harmonics(y, orders)
+            h = health.harmonics(y, orders) if health.finite(y) else {}
             if not h:
-                raise ValueError(f"series {name!r}: need at least 4 samples in the analysed period")
+                raise ValueError(f"series {name!r}: need one full period of finite samples (at least 4) to analyse")
             amps = h["amplitudes"]
             off = (i - (n - 1) / 2) * width
             xs = [k + off for k in range(len(amps))]
@@ -227,7 +285,7 @@ def fft(series: dict, path: str, x: Sequence[float] | None = None, electrical_fr
         ax.grid(False, axis="x")
         ax.tick_params(axis="x", length=0)
         ax.set_xlabel("harmonic order (of the analysed period)")
-        ax.set_ylabel("amplitude")
+        ax.set_ylabel(f"amplitude [{y_label}]" if y_label else "amplitude")
         if n > 1:
             _legend_above(ax, n)
         ax.set_title(title or "harmonics", loc="left", pad=22 if n > 1 else 8)
@@ -292,23 +350,29 @@ def sweep(x: Sequence[float], series: dict, path: str, title: str | None = None,
           y_label: str = "") -> dict:
     """x vs y with markers (parameter sweeps); annotations = min/max and their x per series."""
     _check_series(x, series)
+    series = {n: [math.nan if v is None else float(v) for v in ys] for n, ys in series.items()}
     ann = {}
     with _style() as plt:
         fig, ax = _figure(plt)
         for i, (name, ys) in enumerate(series.items()):
+            ok = [k for k, v in enumerate(ys) if math.isfinite(v)]     # failed sweep points are gaps, never extremes
+            if not ok:
+                raise ValueError(f"series {name!r} has no finite values")
             ax.plot(x, ys, "-o", color=_color(i), markeredgecolor="white", markeredgewidth=1.0, label=name,
                     zorder=3, clip_on=False)
-            kmax = max(range(len(ys)), key=lambda k: ys[k])
-            kmin = min(range(len(ys)), key=lambda k: ys[k])
+            kmax = max(ok, key=lambda k: ys[k])
+            kmin = min(ok, key=lambda k: ys[k])
             ann[name] = {"max": _r(ys[kmax]), "x_at_max": _r(x[kmax]), "min": _r(ys[kmin]),
                          "x_at_min": _r(x[kmin]), "points": len(ys)}
+            if len(ok) < len(ys):
+                ann[name]["missing_points"] = len(ys) - len(ok)
         if len(series) == 1:  # one series: label its maximum directly, no legend box
             (name, ys), = series.items()
             a = ann[name]
             ax.annotate(f"max {_g(a['max'])} at {_g(a['x_at_max'])}", (a["x_at_max"], a["max"]),
                         xytext=(0, 7), textcoords="offset points", ha="center", va="bottom", fontsize=7.5,
                         color=INK2, zorder=4)
-            lo, hi = min(ys), max(ys)
+            lo, hi = ys[kmin], ys[kmax]
             ax.set_ylim(top=hi + 0.15 * ((hi - lo) or abs(hi) or 1.0))
         ax.set_xlabel(x_label)
         ax.set_ylabel(y_label if y_label or len(series) != 1 else next(iter(series)))
@@ -388,21 +452,22 @@ def torque_speed(speed_rpm: Sequence[float], torque_nm: Sequence[float], path: s
                  power_w: Sequence[float] | None = None) -> dict:
     """Torque-speed envelope (top) and power (bottom, computed as T*omega if not given), sharing the speed axis.
 
-    Annotations: max torque, base (corner) speed = highest speed with T >= 98 % of max, max power and its speed.
+    Annotations: max torque, base (corner) speed = highest speed with |T| >= 98 % of max |T|, max power
+    (largest magnitude) and its speed.
     """
     _check_series(speed_rpm, {"torque": torque_nm})
     if power_w is None:
         power_w = [t * n * 2 * math.pi / 60 for t, n in zip(torque_nm, speed_rpm)]
-    tmax = max(torque_nm)
-    base = max((n for n, t in zip(speed_rpm, torque_nm) if t >= 0.98 * tmax), default=None)
-    kp = max(range(len(power_w)), key=lambda k: power_w[k])
+    tmax = max(torque_nm, key=abs)       # signed: a generating (negative) envelope peaks at its largest magnitude
+    base = max((n for n, t in zip(speed_rpm, torque_nm) if t * tmax >= 0.98 * tmax * tmax), default=None)
+    kp = max(range(len(power_w)), key=lambda k: abs(power_w[k]))
     ann = {"max_torque_Nm": _r(tmax), "base_speed_rpm": _r(base), "max_power_W": _r(power_w[kp]),
            "speed_at_max_power_rpm": _r(speed_rpm[kp]), "max_speed_rpm": _r(max(speed_rpm))}
     with _style() as plt:
         fig, (ax, ax2) = _figure(plt, FIG_W, 5.2, nrows=2, sharex=True, gridspec_kw={"height_ratios": [1, 1]})
         ax.plot(speed_rpm, torque_nm, color=_color(0), zorder=3)
         ax.set_ylabel("torque [Nm]")
-        ax.set_ylim(bottom=min(0.0, min(torque_nm)), top=tmax * 1.15 if tmax > 0 else None)
+        ax.set_ylim(bottom=min(0.0, min(torque_nm)), top=max(torque_nm) * 1.15 if max(torque_nm) > 0 else None)
         pk = [p / 1e3 for p in power_w]
         ax2.plot(speed_rpm, pk, color=_color(1), zorder=3)
         ax2.set_ylabel("power [kW]")
@@ -492,7 +557,9 @@ def _prepare(data: dict) -> dict:
         if arr.ndim != 1 or arr.size not in (n, e):
             raise ValueError(f"values[{name!r}] has {arr.size} entries; expected {n} (one per node) or "
                              f"{e} (one per element)")
-        values[name] = (arr, "node" if arr.size == n else "element")  # n == e: treated as nodal
+        declared = ((data.get("quantities") or {}).get(name) or {}).get("location")
+        elemental = arr.size != n or (arr.size == e and declared == "element")   # n == e: nodal unless declared
+        values[name] = (arr, "element" if elemental else "node")
     return {"nodes": nodes, "tris": tris, "epart": epart, "parts": parts, "values": values,
             "quantities": dict(data.get("quantities") or {}), "length_unit": data.get("length_unit") or "",
             "step": data.get("step"), "time": data.get("time"), "case": data.get("case")}
@@ -512,7 +579,7 @@ def validate_field_data(data: dict) -> dict:
          "quantities": {"B": {"result_type": ..., "component": ..., "unit": "T"}},
          "step": 60, "time": 0.0198, "case": null}
 
-    When N == E a value list is taken as nodal. Summary: {"nodes", "elements", "parts", "values":
+    When N == E a value list is taken as nodal unless quantities[name]["location"] says "element". Summary: {"nodes", "elements", "parts", "values":
     {name: "node"|"element"}, "bbox"}.
     """
     fd = _prepare(data)
@@ -881,9 +948,11 @@ def plot(kind: str, data: dict, path: str, x: str | None = None, y: list[str] | 
     if kind == "waveform":
         return waveform(xs, series, path, title, x_label, y_label)
     if kind == "fft":
-        return fft(series, path, xs, electrical_frequency_hz, title=title)
+        return fft(series, path, xs, electrical_frequency_hz, title=title, y_label=y_label)
     if kind == "sweep":
         return sweep(xs, series, path, title, x_label, y_label)
-    tq = next(iter(series.values()))
     pw = series.get("power") or series.get("power_W")
+    tq = next((v for k, v in series.items() if k not in ("power", "power_W")), None)
+    if tq is None:
+        raise ValueError(f"torque_speed needs a torque series; series: {list(series)}")
     return torque_speed(xs, tq, path, title, pw)

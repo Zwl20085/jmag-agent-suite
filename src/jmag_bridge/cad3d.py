@@ -25,10 +25,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import locale
 import re
 import sys
 from collections import defaultdict
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 __all__ = ["StepProduct", "StepSummary", "parse_step_text", "read_step_names", "main"]
@@ -40,10 +41,10 @@ SHEET_ENTITIES = ("SHELL_BASED_SURFACE_MODEL", "FACE_BASED_SURFACE_MODEL")
 #: Product names that carry no information (gmsh's STEP writer, empty).
 DEFAULT_NAME_PATTERN = re.compile(r"^(|Open CASCADE STEP translator.*|NONE|UNKNOWN)$", re.IGNORECASE)
 
-_TOKEN = re.compile(r"'(?:[^']|'')*'|;|[^';]+")
+_TOKEN = re.compile(r"'(?:[^']|'')*'|/\*.*?\*/|;|[^';/]+|/", re.DOTALL)
 _ARG_TOKEN = re.compile(r"'(?:[^']|'')*'|[(),]|[^'(),]+")
 _RECORD = re.compile(r"\s*#(\d+)\s*=\s*([A-Z0-9_]+)\s*\((.*)\)\s*$", re.DOTALL)
-_NEEDED = {"PRODUCT", "PRODUCT_DEFINITION", "PRODUCT_DEFINITION_FORMATION",
+_NEEDED = {"PRODUCT", "PRODUCT_DEFINITION", "PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS", "PRODUCT_DEFINITION_FORMATION",
            "PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE", "PRODUCT_DEFINITION_SHAPE",
            "SHAPE_DEFINITION_REPRESENTATION", "NEXT_ASSEMBLY_USAGE_OCCURRENCE",
            "SHAPE_REPRESENTATION_RELATIONSHIP"} | set(SOLID_ENTITIES)
@@ -98,16 +99,26 @@ class StepSummary:
         return d
 
 
+_ESCAPE = re.compile(r"''|\\\\|\\X2\\([0-9A-Fa-f]*)\\X0\\|\\X4\\([0-9A-Fa-f]*)\\X0\\|\\X\\([0-9A-Fa-f]{2})|\\S\\(.)", re.DOTALL)
+
+
 def _decode_string(tok: str) -> str:
-    """STEP string literal -> text: strip quotes, ``''`` -> ``'``, ``\\X2\\hhhh..\\X0\\`` -> unicode."""
-    s = tok[1:-1].replace("''", "'")
+    """STEP string literal -> text (ISO 10303-21): strip quotes, ``''`` -> ``'``, ``\\\\`` -> ``\\``, ``\\X2\\hhhh..\\X0\\``
+    (UTF-16, surrogate pairs included), ``\\X4\\hhhhhhhh..\\X0\\`` (UTF-32), ``\\X\\hh`` and ``\\S\\c`` (ISO 8859-1)."""
+    def one(m: re.Match) -> str:
+        if m.group(1) is not None:
+            h = m.group(1)
+            return bytes.fromhex(h[:len(h) // 4 * 4]).decode("utf-16-be", "replace")
+        if m.group(2) is not None:
+            h = m.group(2)
+            return bytes.fromhex(h[:len(h) // 8 * 8]).decode("utf-32-be", "replace")
+        if m.group(3) is not None:
+            return chr(int(m.group(3), 16))
+        if m.group(4) is not None:
+            return chr((ord(m.group(4)) + 128) % 0x110000)
+        return m.group(0)[0]
 
-    def x2(m: re.Match) -> str:
-        h = m.group(1)
-        return "".join(chr(int(h[i:i + 4], 16)) for i in range(0, len(h) - len(h) % 4, 4))
-
-    s = re.sub(r"\\X2\\([0-9A-Fa-f]*)\\X0\\", x2, s)
-    return re.sub(r"\\X\\([0-9A-Fa-f]{2})", lambda m: chr(int(m.group(1), 16)), s)
+    return _ESCAPE.sub(one, tok[1:-1])
 
 
 def _split_args(body: str) -> list:
@@ -151,6 +162,8 @@ def _records(text: str):
         raise ValueError("not a STEP Part 21 file: no DATA section")
     buf: list[str] = []
     for tok in _TOKEN.findall(text[m.end():]):
+        if tok.startswith("/*"):                   # a comment may hold quotes and semicolons
+            continue
         if tok != ";":
             buf.append(tok)
             continue
@@ -184,7 +197,8 @@ def parse_step_text(text: str, source: str = "<text>") -> StepSummary:
                     for i in of({"PRODUCT"}) for a in [args[i]]}
     formation_product = {i: args[i][2] for i in of({"PRODUCT_DEFINITION_FORMATION",
                                                     "PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE"})}
-    pd_product = {i: formation_product.get(args[i][2]) for i in of({"PRODUCT_DEFINITION"})}
+    pd_product = {i: formation_product.get(args[i][2]) for i in of({"PRODUCT_DEFINITION",
+                                                                        "PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS"})}
     pds_def = {i: args[i][2] for i in of({"PRODUCT_DEFINITION_SHAPE"})}
     links: dict[int, set] = defaultdict(set)
     for i in of({"SHAPE_REPRESENTATION_RELATIONSHIP"}):
@@ -262,12 +276,27 @@ def _warnings(products: list[StepProduct], n_solids: int) -> list[str]:
     return out
 
 
+def _decode_bytes(raw: bytes) -> tuple[str, str]:
+    """(text, encoding): UTF-8, else the system code page (CAD tools write raw GBK / Shift-JIS names), else Latin-1."""
+    for enc in ("utf-8", locale.getpreferredencoding(False)):
+        try:
+            return raw.decode(enc), enc
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("latin-1"), "latin-1"
+
+
 def read_step_names(path) -> StepSummary:
-    """:func:`parse_step_text` of a file (read as UTF-8, undecodable bytes replaced)."""
+    """:func:`parse_step_text` of a file. Raw non-UTF-8 names are decoded with the system code page and a warning."""
     p = Path(path)
     if not p.is_file():
         raise FileNotFoundError(f"STEP file not found: {p}")
-    return parse_step_text(p.read_text(encoding="utf-8", errors="replace"), source=str(p))
+    text, enc = _decode_bytes(p.read_bytes())
+    s = parse_step_text(text, source=str(p))
+    if enc != "utf-8":
+        s = replace(s, warnings=s.warnings + (f"the file is not UTF-8 (read as {enc}): non-ASCII names may be wrong and "
+                                              "may differ from the JMAG part names; rename by inside point",))
+    return s
 
 
 def main(argv=None) -> int:

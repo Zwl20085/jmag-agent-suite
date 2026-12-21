@@ -379,13 +379,17 @@ class JplotFile:
 
 def part_names(titles: dict[int, str]) -> tuple[list[int], list[str], list[str]]:
     """jplot part ids -> (ids, names, materials). Titles are "Name@Material"; JMAG's generated air regions have an
-    empty title and become "Air_<id>" with material "Air"."""
+    empty title and become "Air_<id>" with material "Air"; a repeated name gets its part id appended."""
     ids, names, mats = [], [], []
+    used: set[str] = set()
     for pid in sorted(titles):
         t = titles[pid] or ""
         name, _, mat = t.rpartition("@") if "@" in t else (t, "", "")
         if not name:
             name, mat = f"Air_{pid}", mat or "Air"
+        if name in used:            # results are reported per name: a repeated name must not swallow the other part
+            name = f"{name}_{pid}"
+        used.add(name)
         ids.append(pid)
         names.append(name)
         mats.append(mat)
@@ -669,7 +673,10 @@ def _fd_arrays(data: dict, quantity: str):
     xy = np.asarray(data["nodes"], dtype=float)
     tris = np.asarray(data["elements"], dtype=np.int64)
     v = np.array([np.nan if a is None else a for a in data["values"][quantity]], dtype=float)
-    if v.size == len(xy):
+    declared = ((data.get("quantities") or {}).get(quantity) or {}).get("location")
+    if v.size == len(tris) and declared == "element":     # also when the mesh has as many nodes as elements
+        loc = "element"
+    elif v.size == len(xy):
         loc = "node"
     elif v.size == len(tris):
         loc = "element"
