@@ -346,7 +346,7 @@ def _leaving(p: tuple, s: list[tuple]) -> list[tuple[float, float]]:
 def _ccw_order(hs: list[int], leave: list[tuple[float, float]]) -> list[int]:
     """Half edges around a node counter-clockwise. Edges leaving with one tangent (touching arcs, an arc running into
     a line) are ordered by curvature: chords of 1-degree samples cannot tell two touching arcs apart."""
-    same = 1e-6
+    same = 1e-3     # rad; coordinates written with 5-6 decimals and snapped nodes turn a tangent by up to ~1e-4
     ang = {h: leave[h][0] % (2 * math.pi) for h in hs}
     ang = {h: a - 2 * math.pi if a > 2 * math.pi - same else a for h, a in ang.items()}
     out: list[list[int]] = []
@@ -374,7 +374,7 @@ def _crossings(prims: list[tuple], tol: float, limit: int = 20) -> list[tuple]:
         for a in active:
             if a[2] > b[3] or b[2] > a[3]:
                 continue
-            for q in _meet(a[4], b[4]):
+            for q in _meet(a[4], b[4], 2 * tol):
                 inner = all(t is not None and min(t, 1 - t) * _length(p) > 2 * tol
                             for p in (a[4], b[4]) for t in [_param(p, q, tol)])
                 if inner and all(math.hypot(q[0] - o[0], q[1] - o[1]) > tol for o in out):
@@ -385,8 +385,10 @@ def _crossings(prims: list[tuple], tol: float, limit: int = 20) -> list[tuple]:
     return out
 
 
-def _meet(p: tuple, q: tuple) -> list[tuple]:
-    """Transversal intersections of the carrier lines / circles of two primitives (tangent contacts left out)."""
+def _meet(p: tuple, q: tuple, depth: float) -> list[tuple]:
+    """Transversal intersections of the carrier lines / circles of two primitives. Contacts that reach less than
+    `depth` (a length) into each other are touches: rounded coordinates make a tangent pair overlap by that much, and
+    the two "intersections" lie sqrt(r * overlap) apart, far more than any point tolerance."""
     if p[0] == "arc" and q[0] == "line":
         p, q = q, p
     if p[0] == "line":
@@ -406,13 +408,13 @@ def _meet(p: tuple, q: tuple) -> list[tuple]:
         cx, cy, r = q[1][0], q[1][1], q[2]
         t0 = (cx - ax) * dx + (cy - ay) * dy
         h = abs((cx - ax) * dy - (cy - ay) * dx)
-        if h >= r * (1 - 1e-9):
+        if h >= r - depth:
             return []
         w = math.sqrt(r * r - h * h)
         return [(ax + t * dx, ay + t * dy) for t in (t0 - w, t0 + w)]
     (x0, y0), r0, (x1, y1), r1 = p[1], p[2], q[1], q[2]
     d = math.hypot(x1 - x0, y1 - y0)
-    if d <= 1e-9 * max(r0, r1) or d >= (r0 + r1) * (1 - 1e-9) or d <= abs(r0 - r1) * (1 + 1e-9):
+    if d <= 1e-9 * max(r0, r1) or d >= r0 + r1 - depth or d <= abs(r0 - r1) + depth:
         return []
     a = (d * d + r0 * r0 - r1 * r1) / (2 * d)
     h = math.sqrt(max(r0 * r0 - a * a, 0.0))

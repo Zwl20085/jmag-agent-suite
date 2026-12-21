@@ -486,7 +486,7 @@ def test_a_single_part_name_is_not_split_into_letters():
 
 def test_unknown_property_applies_nothing():
     o = Obj("x", {"A": 1, "B": 2})
-    with pytest.raises(ops.OpError, match="nothing was applied"):
+    with pytest.raises(ops.OpError, match="no property was set"):
         ops.set_props(o, {"A": 5, "Bee": 7})
     assert o.props == {"A": 1, "B": 2}
     with pytest.raises(ops.OpError, match="'unit'"):

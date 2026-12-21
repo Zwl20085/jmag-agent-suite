@@ -234,6 +234,34 @@ def _invalidate_checks(op: str, args: dict) -> None:
         VERIFY.clear()
 
 
+#: Ops that can take the partial results of a stopped run out of the current project.
+_PARTIAL_OPS = {"run", "delete_study", "project_save", "project_new", "project_open", "connect"}
+
+
+def _track_partial_results(op: str, args: dict, result: Any) -> None:
+    """After a successful op: does the project still hold the partial results of the run that jmag_cancel_run stopped?
+    Not when they were replaced or deleted, and not while another project is open (they are back with that project)."""
+    if op not in _PARTIAL_OPS:
+        return
+    job, res = B.job, result if isinstance(result, dict) else {}
+    if not job or job.get("kind") == "cases":
+        return
+    if op in ("run", "delete_study"):
+        if not job.get("other_project") and args.get("study") == job.get("study") and (
+                args.get("model") is None or job.get("model") in (None, args["model"])):
+            job["partial_gone"] = True
+    elif op == "project_save" and args.get("path") and not job.get("other_project"):
+        job["project_path"] = args["path"]          # Save As: the results go with the open project
+    elif op != "project_save":
+        now, was = res.get("project_path"), job.get("project_path")
+        if now and was:
+            job["other_project"] = not sup.same_file(now, was)
+        else:                                       # an unsaved project on one side: only the same JMAG can hold it
+            job["other_project"] = op != "connect" or bool(now or was) or res.get("jmag_pid") != job.get("pid")
+        if op == "project_new" and not job["other_project"]:
+            job["partial_gone"] = True              # overwrite=true: a new, empty project at the same path
+
+
 async def run_op(op: str, timeout: float = 600, **args: Any) -> dict:
     bad = sup.find_non_finite(args)
     if bad:
@@ -242,6 +270,8 @@ async def run_op(op: str, timeout: float = 600, **args: Any) -> dict:
     env = envelope(await B.call(op, timeout, **{k: v for k, v in args.items() if v is not None}))
     if op in _PROJECT_OPS and env.get("ok"):
         VERIFY.clear()
+    if env.get("ok"):
+        _track_partial_results(op, args, env.get("result"))
     if op == "get_result" and env.get("ok"):     # the worker sends NaN / Inf as text ('nan')
         env["result"] = sup.numeric_columns(env["result"])
     return env
@@ -413,8 +443,18 @@ async def jmag_connect(pid: int | None = None, launch_new: bool = False, visible
         target = launched["pid"]
     env = await run_op("connect", 300, pid=target, launch=False, visible=visible)
     if env["ok"]:
-        save_state(jmag_pid=env["result"]["jmag_pid"])
         env["result"]["launched"] = bool(launched)
+        env = await _remember_pid(env, env["result"]["jmag_pid"])
+    return env
+
+
+async def _remember_pid(env: dict, pid: int | None) -> dict:
+    """Store the pid for the next session. JMAG did what was asked, so a failed write is a warning, not an error."""
+    try:
+        await asyncio.to_thread(save_state, jmag_pid=pid)
+    except OSError as e:
+        return {**env, "warnings": [*env.get("warnings", []), f"state.json could not be written ({e}): the next session "
+                                    "may look for another JMAG; pass pid=... to jmag_connect then"]}
     return env
 
 
@@ -446,9 +486,7 @@ async def jmag_quit(save: bool = False) -> dict:
     save), else a few seconds.
     """
     env = await run_op("quit_app", 600, save=save)
-    if env["ok"]:
-        save_state(jmag_pid=None)
-    return env
+    return await _remember_pid(env, None) if env["ok"] else env
 
 
 @tool(DESTRUCTIVE)
@@ -529,7 +567,7 @@ async def jmag_save_project(path: str | None = None, overwrite: bool = False) ->
         info = await run_op("app_info", 60)
         if not info["ok"]:
             return info
-        if os.path.normcase(os.path.abspath(info["result"].get("project_path") or ".")) != os.path.normcase(target):
+        if not sup.same_file(info["result"].get("project_path"), target):
             return _bad_input(ValueError(f"{target} already exists and is not the open project"),
                               "choose another path, or pass overwrite=true to replace that project")
     return await run_op("project_save", 600, path=target)
@@ -1079,10 +1117,12 @@ async def _post(study: str, model: str | None, electrical_frequency_hz: float | 
 
 
 def _was_cancelled(study: str, model: str | None) -> bool:
-    """True when the last bridge run of this study was stopped by jmag_cancel_run. JMAG keeps the partial results and
-    reports them like finished ones; its interruption message is not a safe sign (another GUI language)."""
+    """True when the study holds the partial results of the last bridge run, stopped by jmag_cancel_run. JMAG keeps them
+    and reports them like finished ones; its interruption message is not a safe sign (another GUI language).
+    A run cancelled before its solve started left the earlier results alone (see also _track_partial_results)."""
     job = B.job or {}
-    return (bool(job.get("cancel_requested")) and job.get("kind") != "cases" and job.get("study") == study
+    return (bool(job.get("cancel_requested")) and bool(job.get("solve_started")) and job.get("kind") != "cases"
+            and not job.get("partial_gone") and not job.get("other_project") and job.get("study") == study
             and (model is None or job.get("model") in (None, model)))
 
 
@@ -1236,11 +1276,12 @@ async def _start_run(study: str, overwrite: bool, check_first: bool, force: bool
         args = {"study": study, "overwrite": overwrite}
         if model:
             args["model"] = model
+        job["solve_started"] = True
         return runner.call("run", 30 * 24 * 3600, **args)
 
     job = {"id": uuid.uuid4().hex[:8], "study": study, "model": model, "started": time.time(), "done": False,
            "runner": runner, "folder": folder, "total_steps": total_steps, "freq": electrical_frequency_hz, "precheck": pre,
-           "pid": pid}
+           "pid": pid, "project_path": info["result"].get("project_path")}
     VERIFY.invalidate(study, model)   # the study gets new results: earlier post/physics checks no longer apply
     loop = asyncio.get_running_loop()
     fut = loop.run_in_executor(None, work)
@@ -1380,12 +1421,29 @@ async def _unowned_run_status() -> dict:
     return st
 
 
-async def _press_abort(steps: list[str], pid: int | None) -> None:
-    """Abort in 'Run Analysis', then answer JMAG's 'Stop calculation' prompt (windows of `pid` only when given)."""
-    r = await asyncio.to_thread(winui.click, "Abort", "Run Analysis", 3.0, pid=pid)
+def _click_abort(pid: int | None, job: dict | None) -> dict:
+    """Press Abort and note it on the job (job["stop_sent"]). Runs in a thread, so the note is made even when the MCP
+    client gives up on jmag_cancel_run meanwhile; "pressing" counts as sent until the click has answered."""
+    if job is None:
+        return winui.click("Abort", "Run Analysis", 3.0, pid=pid)
+    if not job.get("stop_sent"):
+        job["stop_sent"] = "pressing"
+    r = winui.click("Abort", "Run Analysis", 3.0, pid=pid)
     if r.get("clicked"):
-        steps.append("pressed Abort")
-        for _ in range(10):
+        job["stop_sent"] = True
+    elif job["stop_sent"] == "pressing":
+        job["stop_sent"] = None
+    return r
+
+
+async def _press_abort(steps: list[str], pid: int | None, job: dict | None = None) -> None:
+    """Abort in 'Run Analysis', then answer JMAG's 'Stop calculation' prompt (windows of `pid` only when given)."""
+    pressed_before = bool(job and job.get("stop_sent"))
+    r = await asyncio.to_thread(_click_abort, pid, job)
+    if r.get("clicked") or pressed_before:      # an earlier jmag_cancel_run may have left the prompt unanswered
+        if r.get("clicked"):
+            steps.append("pressed Abort")
+        for _ in range(10 if r.get("clicked") else 1):
             a = await asyncio.to_thread(winui.click, "Yes, and open results", "Stop calculation", 20.0, pid=pid)
             if a.get("clicked"):
                 steps.append("answered 'Yes, and open results'")
@@ -1393,7 +1451,8 @@ async def _press_abort(steps: list[str], pid: int | None) -> None:
             await asyncio.sleep(0.5)
 
 
-async def _abort_protocol(folder: str | None, steps: list[str], pid: int | None = None) -> bool:
+async def _abort_protocol(folder: str | None, steps: list[str], pid: int | None = None,
+                          job: dict | None = None) -> bool:
     """The verified stop order: Abort in 'Run Analysis' -> answer 'Stop calculation' -> wait up to 10 s for the
     solver -> only then terminate the ExecSolver/jam tree working in `folder`. Appends what it did to steps.
 
@@ -1408,12 +1467,12 @@ async def _abort_protocol(folder: str | None, steps: list[str], pid: int | None 
         return bool(why)
 
     if not folder:
-        await _press_abort(steps, pid)
+        await _press_abort(steps, pid, job)
         steps.append("solver tree not killed: the calc folder of this run is unknown, so its solver process cannot "
                      "be told apart from other solves on this machine")
         return False
     matched = await asyncio.to_thread(solver_monitor.solver_processes, folder)
-    await _press_abort(steps, pid)
+    await _press_abort(steps, pid, job)
     if unknown(matched):
         return False
     if not matched:
@@ -1426,6 +1485,8 @@ async def _abort_protocol(folder: str | None, steps: list[str], pid: int | None 
         await asyncio.sleep(0.5)
     if unknown(left):
         return False
+    if job is not None:
+        job["stop_sent"] = True
     killed = await asyncio.to_thread(solver_monitor.kill_solver, folder)
     steps.append(f"terminated solver processes {killed}")
     left = await asyncio.to_thread(solver_monitor.solver_processes, folder)
@@ -1465,7 +1526,9 @@ async def jmag_cancel_run() -> dict:
     if job.get("done"):
         r = await _cancel_unowned()     # a later solve started in the GUI of the connected JMAG
         return r if r["ok"] else {"ok": False, "error": {
-            "message": "nothing is running", "hint": "the last run of this bridge has finished; jmag_run_status shows it"}}
+            "message": "nothing is running", "hint": "the last run of this bridge " + (
+                "was stopped by an earlier jmag_cancel_run: its results are partial" if job.get("stop_sent") else
+                "has finished") + "; jmag_run_status shows it"}}
     job["cancel_requested"] = True      # a run still being set up stops before Run; its results are never "finished"
     if job.get("kind") == "cases":  # stop starting new cases; kill target = current case folder
         _cases_cancel_prepare(job)
@@ -1473,15 +1536,17 @@ async def jmag_cancel_run() -> dict:
         r = await run_op("calc_folder", 60, study=job["study"], model=job.get("model"))
         job["folder"] = (r.get("result") or {}).get("folder") if r.get("ok") else None
     steps: list[str] = []
-    verified = await _abort_protocol(job.get("folder"), steps, job.get("pid"))
+    if job.get("stop_sent"):
+        steps.append("an earlier jmag_cancel_run had already sent the stop: the results of this run are partial")
+    verified = await _abort_protocol(job.get("folder"), steps, job.get("pid"), job)
     for k in range(60):
         if job.get("done"):
             break
         if k % 10 == 9 and "pressed Abort" not in steps:    # the progress window may open only now
-            await _press_abort(steps, job.get("pid"))
+            await _press_abort(steps, job.get("pid"), job)
         await asyncio.sleep(0.5)
     if job.get("done") and job.get("kind") != "cases" and (job.get("response") or {}).get("ok") \
-            and "pressed Abort" not in steps and not any(x.startswith("terminated") for x in steps):
+            and not job.get("stop_sent"):       # sent by this call or by an earlier one: never "complete"
         job["cancel_requested"] = False
         job.pop("post", None)
         steps.append("the run finished by itself before it could be stopped: its results are complete")
@@ -3047,11 +3112,12 @@ async def jmag_export_table(study: str, path: str, kind: str = "all_tables", tab
 
 @tool(WRITES)
 async def jmag_case_report(study: str, path: str, case: int | None = None, model: str | None = None) -> dict:
-    """JMAG's own case report (Study.WriteCaseReport) for the current case or case=k; path e.g. report.html.
+    """JMAG's own case report (Study.WriteCaseReport) for the current case or case=k; path e.g. report.html (HTML
+    only; result tables as CSV: jmag_export_table or jmag_export_results).
     VERIFIED on 23.0: writes <name>.html plus a <name>_images/ folder (~2 s). jmag_make_report builds the
     bridge's own report with verdicts, invariants and plots."""
     target = _abs(path)
-    if not target.lower().endswith((".html", ".htm")):
+    if not target.lower().endswith((".html", ".htm")):     # JMAG's manual: "displayed in HTML format"; no other writer
         return _bad_input(ValueError(f"path {target!r} must end with .html"), "e.g. D:/work/report.html")
     return await run_op("write_case_report", 1800, study=study, path=target, case=case, model=model)
 

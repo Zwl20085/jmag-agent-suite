@@ -104,7 +104,7 @@ def test_cancel_tool_passes_the_unknown_state_on(br, monkeypatch):
     monkeypatch.setattr(server.solver_monitor, "solver_processes", lambda *a, **k: FAILED)
     br.job = _done_job(done=False, folder="C:/w/Case1", future=None)
 
-    async def abort(steps, pid):
+    async def abort(steps, pid, job=None):
         br.job["done"] = True
         steps.append("pressed Abort")
     monkeypatch.setattr(server, "_press_abort", abort)
@@ -157,7 +157,7 @@ def test_cancel_reports_a_designer_that_died_with_the_solve(br, monkeypatch, ali
     assert out["designer_alive"] is alive and ("launch_new=true" in out["hint"]) is not alive
     br.job = _done_job(done=False, folder=None, future=None)
 
-    async def abort(steps, pid):
+    async def abort(steps, pid, job=None):
         br.job["done"] = True
     monkeypatch.setattr(server, "_press_abort", abort)
     assert asyncio.run(server.jmag_cancel_run())["designer_alive"] is alive

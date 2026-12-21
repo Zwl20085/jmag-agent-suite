@@ -313,12 +313,19 @@ def _interp(x: Sequence[float], y: Sequence[float], t: float) -> float:
     return out
 
 
+def _rounding(dt: float, period: float) -> float:
+    """Mismatch between the data and the stated period that comes from a time step or frequency given in rounded
+    figures (f = 33.3 Hz: 0.1 % of the period), not from missing data: 0.1 step or 0.3 % of the period, never more than
+    half a step."""
+    return min(0.5 * dt, max(0.1 * dt, 3e-3 * period))
+
+
 def _period_grid(x: Sequence[float], period: float) -> tuple[int, list[float]] | None:
     """Uniform grid (both ends included) over the last period of x.
 
     Returns (index, []) when the samples x[index:] already are that grid, (-1, times) when the signal must be
     interpolated onto it (period not a whole number of steps - JMAG retimes steps for the slide mesh - or steps that
-    are not uniform), None when x does not reach back one period."""
+    are not uniform), None when x does not reach back one period (within _rounding)."""
     n = len(x)
     if n < 3 or period <= 0 or any(b <= a for a, b in zip(x, x[1:])):
         return None
@@ -330,7 +337,7 @@ def _period_grid(x: Sequence[float], period: float) -> tuple[int, list[float]] |
     tol = 1e-3 * dt
     if j > 0 and t0 - x[j - 1] <= tol:
         j -= 1
-    if t0 < x[0] - tol:
+    if t0 < x[0] - _rounding(dt, period):
         return None
     if abs(x[j] - t0) <= tol and all(abs(x[k] - (t0 + (k - j) * period / (n - 1 - j))) <= tol
                                                     for k in range(j, n)):
@@ -356,7 +363,7 @@ def last_period(x: Sequence[float], y: Sequence[float], period: float) -> tuple[
     grid = _period_grid(x, period)
     if grid is None:
         span, dt = x[-1] - x[0], (x[-1] - x[0]) / (len(x) - 1)
-        whole = dt > 0 and abs(span + dt - period) <= 1e-3 * dt
+        whole = dt > 0 and abs(span + dt - period) <= _rounding(dt, period)
         return (list(x), list(y)) if whole else ([], [])
     j, times = grid
     return (list(x[j + 1:]) if j >= 0 else times[1:]), _on_grid(x, y, grid)[1:]
@@ -470,6 +477,9 @@ def power_balance(t: Sequence[float], currents: dict, fluxes: dict, torque: Sequ
     if all(v == 0.0 for i in currents.values() for v in i):
         return unjudged("all coil currents are zero (open circuit / cogging run): there is no electrical power to "
                         "balance; run the check on a load point", **numbers)
+    if s_app == 0.0 and p_mech == 0.0:
+        return unjudged("flux linkage and torque are zero at every step: there is no power to balance (is the coil "
+                        "linked to the circuit, and is this the right case?)", **numbers)
     if max(abs(p_e), abs(p_mech)) < 0.01 * s_app:
         return unjudged("the active power is below 1 % of the apparent power (current almost purely on the d axis): "
                         "its relative error is not meaningful; run the check on a point with torque", **numbers)

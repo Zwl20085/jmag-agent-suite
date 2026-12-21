@@ -381,6 +381,7 @@ def part_names(titles: dict[int, str]) -> tuple[list[int], list[str], list[str]]
     """jplot part ids -> (ids, names, materials). Titles are "Name@Material"; JMAG's generated air regions have an
     empty title and become "Air_<id>" with material "Air"; a repeated name gets its part id appended."""
     ids, names, mats = [], [], []
+    given = {(titles[pid] or "").rpartition("@")[0] or titles[pid] for pid in titles}
     used: set[str] = set()
     for pid in sorted(titles):
         t = titles[pid] or ""
@@ -389,6 +390,8 @@ def part_names(titles: dict[int, str]) -> tuple[list[int], list[str], list[str]]
             name, mat = f"Air_{pid}", mat or "Air"
         if name in used:            # results are reported per name: a repeated name must not swallow the other part
             name = f"{name}_{pid}"
+            while name in used or name in given:        # "M_3" may be the real name of another part
+                name = f"{name}_{pid}"
         used.add(name)
         ids.append(pid)
         names.append(name)

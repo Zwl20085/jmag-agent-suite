@@ -126,7 +126,7 @@ def check_magnet(br: float | None = None, mu_r: float | None = None, temperature
             raise MaterialInputError(f"B at H = 0 (Br) is {br_t:.4g} T, outside (0, 1.6] T", "check units (T, A/m)")
         hcb = _h_at_b0(rows)
         mu_rec = _slope_at_zero(rows) / MU0
-        if not 0.99 <= mu_rec <= 2.0:
+        if not 0.8 <= mu_rec <= 2.0:    # B tabulated to 0.01 T puts a true 1.01 at 0.95; a wrong unit is off by ~80 up
             warnings.append(f"recoil slope at H = 0 is mu_r = {mu_rec:.3g}; permanent magnets have 1.0-1.3 (AlNiCo a few):"
                             " check that H is in A/m (not kA/m or Oe) and B in T")
         if hcb is None:
