@@ -52,6 +52,13 @@ def check_bh_table(bh: Sequence[Sequence[float]]) -> dict:
                                      "a magnetisation curve never rises slower than mu0 (B = mu0 H + J, J >= 0 rising)")
     h_max, b_max = rows[-1]
     j_end = b_max - MU0 * h_max
+    mu_max = max((b1 - b0) / (h1 - h0) for (h0, b0), (h1, b1) in zip(rows, rows[1:])) / MU0
+    if mu_max > 1e6:
+        warnings.append(f"steepest slope is mu_r = {mu_max:.3g}, above any electrical steel: H must be in A/m "
+                        "(not kA/m), B in T")
+    if j_end > 2.5:
+        warnings.append(f"polarisation at the last point is {j_end:.3g} T; iron saturates near 2.15 T and CoFe near "
+                        "2.4 T: check the units of B")
     if h_max < 2e4:
         warnings.append(f"curve ends at H = {h_max:g} A/m; JMAG extrapolates with slope mu0 beyond it - "
                         f"extend to >= 1e5 A/m for deep saturation (tooth tips, ribs)")
@@ -118,6 +125,10 @@ def check_magnet(br: float | None = None, mu_r: float | None = None, temperature
         if not (BR_RANGE[0] < br_t <= BR_RANGE[1]):
             raise MaterialInputError(f"B at H = 0 (Br) is {br_t:.4g} T, outside (0, 1.6] T", "check units (T, A/m)")
         hcb = _h_at_b0(rows)
+        mu_rec = _slope_at_zero(rows) / MU0
+        if not 0.8 <= mu_rec <= 2.0:    # B tabulated to 0.01 T puts a true 1.01 at 0.95; a wrong unit is off by ~80 up
+            warnings.append(f"recoil slope at H = 0 is mu_r = {mu_rec:.3g}; permanent magnets have 1.0-1.3 (AlNiCo a few):"
+                            " check that H is in A/m (not kA/m or Oe) and B in T")
         if hcb is None:
             warnings.append("curve does not reach B = 0; JMAG extrapolates below the first point")
         return {"kind": "nonlinear", "table": [[h, b] for h, b in rows], "br": br_t, "hcb": hcb, "warnings": warnings}
@@ -156,6 +167,14 @@ def _interp_zero(rows: list[tuple[float, float]]) -> float:
         if h0 <= 0.0 <= h1:
             return b0 + (b1 - b0) * (0.0 - h0) / (h1 - h0)
     return rows[-1][1]
+
+
+def _slope_at_zero(rows: list[tuple[float, float]]) -> float:
+    """dB/dH of the segment that reaches H = 0 from the second quadrant."""
+    for (h0, b0), (h1, b1) in zip(rows, rows[1:]):
+        if h0 < 0.0 <= h1:
+            return (b1 - b0) / (h1 - h0)
+    return MU0
 
 
 def _h_at_b0(rows: list[tuple[float, float]]) -> float | None:

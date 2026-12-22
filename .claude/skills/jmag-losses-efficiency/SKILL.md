@@ -1,6 +1,6 @@
 ---
 name: jmag-losses-efficiency
-description: Loss, efficiency and temperature work with JMAG-Designer through the jmag MCP tools - iron loss (hysteresis, eddy, excess) via a loss study, copper loss including AC/proximity effects, magnet eddy loss, PWM harmonic losses, material loss data, efficiency maps (EfficiencyMapDefinition), reading loss tables and checking efficiency against the power balance; plus an honest thermal workflow (the bridge has no thermal tooling and JMAG 23 scripting no loss-to-heat API, so losses are exported to Motor-CAD / Icepak / a lumped model). Use when the user asks about losses, efficiency, efficiency maps, heat, temperature rise, hot spots or cooling of a JMAG model.
+description: Losses, efficiency and temperature of a JMAG model. Use for iron loss (hysteresis, eddy), copper or AC / proximity loss, magnet eddy loss, PWM losses, loss studies, efficiency maps, and questions about heating, temperature rise, hot spots or cooling (the bridge has no thermal solver, so this covers loss export to Motor-CAD / Icepak and lumped estimates).
 ---
 
 # Losses, efficiency and temperature
@@ -33,8 +33,9 @@ Details, material data and PWM rules: `references/losses.md`.
 3. `jmag_loss_study(action='create', study=<solved>, name=..., parts=[cores], frequency_hz=f_e,
    reference_steps=[first, last step of the last electrical period])` -> runs in seconds ->
    per-part totals; `action='results'` re-reads them. `frequency_hz` is required in practice
-   (with 0 the solver aborts "Frequency is 0[Hz]"). Rows of loss tables are frequency
-   components; totals sum over rows. Divide by part mass for W/kg.
+   (with 0 the solver aborts "Frequency is 0[Hz]"). In a loss table row 0 (labelled
+   0 Hz) **is the total**; rows 1.. are its frequency components - do not add the rows together.
+   Use `total` / `per_part` from the tool. Divide by part mass for W/kg.
 4. Copper loss by hand at the winding temperature; magnet/bar/AC loss from `Joule Loss`.
 5. Efficiency `eta = P_out / (P_out + P_loss)` (motoring), `P_out = <T> omega_m` with `<T>`
    from the Torque table over the last period.

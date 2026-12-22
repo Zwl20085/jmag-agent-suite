@@ -1,6 +1,6 @@
 ---
 name: jmag-troubleshooting
-description: Diagnoses JMAG-Designer problems seen through the jmag MCP tools - hangs and modal dialogs, crashes (JmagCrashed), worker timeouts and restarts, non-convergence, negative element volume, wrong torque sign or magnitude, empty or missing result tables, parts missing or merged after import, licence failures, and orphaned JMAG processes - with a symptom -> tool -> fix tree and the meaning of every finding code from jmag_check and the post-run check. Use when a jmag_* call fails or times out, a run aborts, results look wrong or empty, or the user reports that JMAG is stuck, crashed or behaving strangely.
+description: Fix a JMAG that is stuck, crashed or giving wrong output. Use when a jmag_* call fails or times out, a dialog blocks, a run aborts or does not converge, elements have negative volume, torque has the wrong sign or size, result tables are empty, parts are missing or merged after import, a licence error appears, or orphaned JMAG processes are left behind. Explains every jmag_check finding code.
 ---
 
 # Troubleshooting JMAG through the bridge
@@ -21,11 +21,14 @@ Never "fix" by deleting results, killing processes or re-running blindly without
 
 | Symptom | Look with | Usual cause -> fix |
 |---|---|---|
-| Call times out; "worker was restarted" | `jmag_dialogs`, `jmag_screenshot` | modal dialog (save-project prompt, licence, overwrite) -> press a safe button (`jmag_dialogs(click='Cancel')`), then `jmag_connect` |
+| Call times out; "worker was restarted" | `jmag_dialogs`, `jmag_screenshot` | modal dialog (save-project prompt, licence, overwrite) -> press a safe button (`jmag_dialogs(click='Cancel', title_filter='<title>')`, never on `Run Analysis`), then `jmag_connect` |
 | Geometry import hangs | `jmag_dialogs` | project never saved -> `jmag_new_project` / `jmag_save_project` first |
 | `JmagCrashed` | `jmag_status` | Designer died -> `jmag_connect(launch_new=true)`, reopen the last saved copy, `jmag_cleanup`; save before risky steps next time |
 | `ok: false`, `JmagError` | `jmag_messages` | JMAG logged an error in that op -> treat the result as invalid, fix the named object/property |
 | `ok: false`, `OpError` | `error.hint` | bridge refused (unknown name, missing part, read-back mismatch) -> use the suggested names |
+| `UnknownArgument` | `error.message` | misspelt argument name; nothing was run -> use the suggested one |
+| "N parts are named ..." (`OpError`) | `jmag_list_parts` | several parts share a name, so the reference is ambiguous -> `jmag_rename_parts` by id or inside point first |
+| Client gave up, `jmag_status` shows `worker.busy` | `jmag_status` | the call is still running in JMAG (`op`, `for_s`) -> wait; do not repeat the call |
 | "a solve is running; only read-only tools are allowed" | `jmag_run_status` | wait, or `jmag_cancel_run` |
 | Run never finishes / no progress | `jmag_run_status`, `jmag_status` (`stalled`, `newest_monitor_age_s`) | dialog waiting, huge mesh, Newton stuck -> procedure in `references/dialogs.md` section 3; `jmag_cancel_run` (never kill Designer) |
 | NEGATIVE_ELEMENT_VOLUME | contour/model image with mesh | moving parts on a normal mesh or a part bridging rotor and stator -> slide mesh (`MeshType 1`, `AutoSlide 1`), suppress the gap part |
@@ -51,7 +54,10 @@ Longer explanations and the decision tree for hangs, crashes and wrong results:
 ## Process hygiene (what is and is not safe)
 
 - `jmag_cancel_run` follows the verified order: Abort -> answer "Stop calculation" -> only then
-  terminate the solver. Killing the solver first has crashed Designer.
+  terminate the solver. Killing the solver first has crashed Designer. `solver_stopped_verified: false` = check
+  `jmag_status.solver_processes`; `designer_alive: false` = JMAG closed with the solve: reconnect, reopen.
+- Save before a long solve and keep the session open until it ends. If the client kills the server's whole process tree
+  mid-solve, Designer crashes when the solve ends (23.0, 2026-12-21); a normal disconnect is safe.
 - `jmag_cleanup` only kills helpers whose parent Designer is gone. Never kill a Designer the
   engineer opened; ask.
 - A Designer launched by the bridge is detached and survives the agent session; tell the user

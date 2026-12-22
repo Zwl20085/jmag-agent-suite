@@ -9,7 +9,8 @@ Values computed with the star-of-slots method (double layer, 60-degree phase spr
 skill; cross-check any design with `jmag_winding_plan`.
 
 - `q = Q / (2p * 3)` slots per pole per phase.
-- `y` coil pitch in slots (1 = tooth coil).
+- `y` coil pitch in slots (1 = tooth coil). `jmag_winding_plan` picks the nearest whole pitch and, on a tie (q = 1/2:
+  12s/8p, 9s/6p), the tooth coil `y = 1`; pass `coil_pitch` for another one.
 - `kw1` fundamental winding factor (double layer).
 - `LCM(Q, 2p)` = number of cogging periods per mechanical revolution; cogging period =
   `360 / LCM` mechanical degrees. Larger LCM -> usually lower cogging amplitude.

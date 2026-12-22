@@ -38,7 +38,10 @@ def _run_ps(script: str, *args: str, timeout: int = 60) -> list[dict]:
                               encoding="utf-8", errors="replace", creationflags=_NO_WINDOW)
     except subprocess.TimeoutExpired:
         return [{"error": f"{script} timed out after {timeout}s"}]
-    return _parse(proc.stdout)
+    rows = _parse(proc.stdout)
+    if not rows and proc.returncode:  # a script that could not run is not "no dialogs"
+        return [{"error": f"{script} failed (exit {proc.returncode}): {proc.stderr.strip()[-300:]}"}]
+    return rows
 
 
 def _filters(title_filter: str, pid: int | None) -> list[str]:
@@ -47,7 +50,7 @@ def _filters(title_filter: str, pid: int | None) -> list[str]:
 
 def dialogs(title_filter: str = "", pid: int | None = None) -> list[dict]:
     """Visible JMAG dialogs: kind (modal|progress|window), title, text, buttons. pid: only windows of that
-    JMAG process (default: every designer/modeller process on the machine)."""
+    JMAG process and of the Geometry Editor it started (default: every designer/modeller process on the machine)."""
     return _run_ps("dialogs.ps1", *_filters(title_filter, pid))
 
 
@@ -63,7 +66,11 @@ def click(button: str, title_filter: str = "", wait: float = 15.0, pid: int | No
     before = [d for d in dialogs(title_filter, pid) if button in (d.get("buttons") or [])]
     if not before:
         return {"clicked": False, "reason": f"no dialog with a '{button}' button", "dialogs": dialogs("", pid)}
-    args = ["-Click", button] + _filters(title_filter, pid)
+    owners = {d.get("pid") for d in before}
+    if len(owners) > 1:  # never answer the dialog of a JMAG instance nobody asked about
+        return {"clicked": False, "reason": f"'{button}' is offered by {len(owners)} JMAG processes; pass a title_filter "
+                                            "that matches only the dialog you mean", "dialogs": before}
+    args = ["-Click", button] + _filters(title_filter, pid or before[0].get("pid"))
     proc = subprocess.Popen(_cmd("dialogs.ps1", *args), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             creationflags=_NO_WINDOW)
     t_end = time.time() + wait

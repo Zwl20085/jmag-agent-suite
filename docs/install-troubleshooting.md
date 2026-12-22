@@ -137,7 +137,7 @@ agent to call `jmag_guide` first. With no arguments it returns the index and the
 
 - Licence: a licence dialog or an unlicensed module stops the launch or the run. Call `jmag_dialogs` and
   `jmag_screenshot`. JMAG has no licence query; only you or your administrator can fix it. Do not retry in a loop.
-- Modal dialogs: an open dialog blocks every call. Close it with `jmag_dialogs(click='Cancel')`.
+- Modal dialogs: an open dialog blocks every call. Close it with `jmag_dialogs(click='Cancel', title_filter='<title>')` (never on the `Run Analysis` window).
 - Geometry import hangs: the Geometry Editor needs a saved project. The self-test creates one; for your own scripts
   call `jmag_new_project` or `jmag_save_project` first.
 - Values outside range: the result lists each check with its range. Send it with a bug report. The README says
@@ -152,7 +152,7 @@ restarts.
 ```text
 jmag_dialogs                      list dialogs with title, text and buttons
 jmag_screenshot                   all JMAG windows as images, even hidden ones
-jmag_dialogs(click='Cancel')      press a safe button, then call jmag_connect
+jmag_dialogs(click='Cancel', title_filter='<title>')   press a safe button (never on 'Run Analysis'), then jmag_connect
 ```
 
 ## Where are the logs and the journal

@@ -242,6 +242,49 @@ is "(JMAG-Designer 23.0, 2026-11-09)".
   `JMAG_BRIDGE_HOME` set in the client's shell does not reach a server started through `StdioServerParameters`
   unless `env=` passes it; `examples/spm_motor/run_mcp.py` used the default state folder.
 
+## Session loss, cancel under load, cases, slide-mesh division (measured 2026-12-21, JMAG-Designer 23.0.01zv)
+
+Models: `examples/spm_motor` (12s/4p SPM) and the self-test C-core (812 elements), all over MCP.
+
+- Session lost during a solve, `Load_cogging` (91 steps, solver running about 12 s more). (a) stdin closed by a client
+  that kills nothing: the server exits in 0.2 s, the runner worker stays until Run returns, Designer stays alive.
+  (b) runner killed, by hand or by the MCP Python client, whose Windows job object ends the whole process tree on exit:
+  the solve goes on, and Designer is gone within 8 s of its end. In the one case looked up in the event log it was an
+  access violation (c0000005) in `ProcessLink.dll`, after `jmag_cancel_run` had stopped a solve whose session was lost.
+  Unsaved changes are lost; the saved project opened again.
+- `jmonitor` is appended to when the previous run left no result to delete (Designer had crashed mid-solve): 310 old +
+  120 new `*End_of_Step` blocks. A run starts at the `*CONTROL_DATA` block of step 1; the bridge counts from the last one.
+- Cancel of a bridge-owned run at step ~120 of 4001: 15 s, solver gone by itself, Designer alive, 129 result rows,
+  post-check RUN_INTERRUPTED and RUN_INCOMPLETE.
+- Cancel of a 20001-step run of the small C-core that had solved all its steps and was writing result files: a window
+  "JMAG-Designer: Canceling calculation" appears, UI Automation gets no answer from Designer (60 s timeouts), the
+  solver is still there 10 s after the prompt, and the kill fallback ends it. Designer alive, 166 s in all, no results.
+  Left alone, the solver was still writing 7 min after such a cancel. A new Run into that calc folder failed ("Please
+  check write permission of calculation directory").
+- Two `jmag_cancel_run` at once on that model (step ~960): both pressed Abort, Designer had not returned from Run 30 s
+  after the kill, the bridge ended the runner, and Designer went down with an access violation in `ProcessLink.dll`
+  (2026-12-21 23:50:50, 1 of 1). Three single cancels also ended the runner after 30 s and Designer survived. Since then
+  calls made meanwhile join the first stop, and the runner is kept for up to 120 s: 5 of 5 cancels on one Designer (3
+  overlapping, 2 with the first call abandoned) ended with the runner's own return, 185-202 s each, Designer alive.
+- With 2001 steps the same model kept its partial results (98 s and 86 s, no kill). One of the two runs came back ok with
+  results and without the "interruption key" message: only the bridge's own record marks such results as partial.
+- `Circuit.DeleteComponent(name)` removes the drawn instance too: `NumInstances` 4 before and after a refused
+  `jmag_circuit_add` of three components, and the exported circuit image is identical. `Study.DeleteCircuit()` leaves
+  `HasCircuit()` false.
+- `Study.DeleteResultCurrentCase()` followed by `Run()` leaves the results of the other design-table cases in place
+  (cases 0 and 1 solved, `jmag_run` on case 0, both `has_result` afterwards). `Study.DeleteResult()` was replaced by it.
+- Slide mesh, `CircumferentialDivision` 720 and 121 steps of 3 deg: with `AutoDivision` 1 (the default) JMAG chose its
+  own division and changed the steps to 129 (27 379 elements, 1.7739 N m, max |B| 2.2036 T); with `AutoDivision` 0
+  (`AutoGapDivision` left at 1) the 121 steps stayed (26 687 elements, 1.7730 N m, 2.1784 T). Changing the division on a
+  copy whose steps had already been rewritten gave a 3 % difference between the last two periods.
+- Power balance by the mid-point rule: 0.18 % at the maximum-torque angle (1.7730 N m) and 0.21 % at 60 deg from it
+  (PhaseU -30, 0.8867 N m = 0.5001 x the maximum). The backward rule used
+  before gave 0.11 % at the optimum (2026-11-09) but adds omega dt / 2 (5.2 % at 60 steps per period) of the reactive
+  power as numerical loss (calculated, not measured).
+- Radial magnet `outward` false and true both read back as set (`GetOrientation`).
+- After `SaveAs` / `Load`, `GetProjectPath()` names the requested file, with `/` or `\` separators, also when the
+  request used an 8.3 short path.
+
 ## Open questions (unverified)
 
 Things the repository does not yet know. Do not state them as facts; settle them on a real JMAG and move the answer
@@ -250,8 +293,7 @@ into the sections above.
 - `replay.py` (journal -> script) targeting a second model: the script replays each op with the arguments the
   journal recorded (`model` only when the original call passed one) against whatever model is current when it
   runs, so a replay into a project with a second model may act on the wrong one; not tried.
-- `jmag_cancel_run`'s kill fallback (solver still alive 10 s after the prompt was answered) without a bridge job:
-  in the 2026-11-09 test the solver exited by itself, so the kill of the one project calc folder was not exercised.
+- `jmag_cancel_run`'s kill fallback without a bridge job (the owned path was exercised on 2026-12-21, see above).
 - Typical `last_write_age_s` / `newest_monitor_age_s` during long 3D solves: the threshold behind `stalled` has no
   measured basis for 600 k-element models (2D: 0.0-0.1 s, see above).
 - The MCP client's own tool timeout (Claude Code and other clients): unknown, so the skills say "keep

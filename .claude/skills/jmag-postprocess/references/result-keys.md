@@ -30,8 +30,8 @@ The bridge's `jmag_get_result` tries display names first, then internal keys.
 - `stats.<column>`: `n, mean, rms, min, max, pk_pk`, and `ripple_pct_of_mean` only for
   DC-like signals (|mean| > 0.1 rms).
 - With `electrical_frequency_hz`: `last_period` = `{mean, fundamental, thd_pct (AC only),
-  harmonic_amplitudes[0..9]}` (peak values, order k = k x f_e, last full period, endpoint
-  excluded) and `periodicity` (difference between the last two periods; `steady` flag).
+  harmonic_amplitudes}` (orders 0..9 by default, `n_harmonics` up to 64; peak values, order k =
+  k x f_e, last full period, endpoint excluded; `thd_pct` is over orders 2..15) and `periodicity` (difference between the last two periods; `steady` flag).
 
 ## 3. Derived quantities (compute and cite the inputs)
 

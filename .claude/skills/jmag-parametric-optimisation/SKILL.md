@@ -1,6 +1,6 @@
 ---
 name: jmag-parametric-optimisation
-description: Parametric studies, sweeps, DOE and optimisation in JMAG-Designer through the jmag MCP tools - study equations, design-table cases (jmag_case_table), batch runs (jmag_run_cases), runtime budgeting, geometry variables (regenerate DXF per case vs equation-driven JMAG parameters), mesh-convergence and mesh-noise traps, JMAG's optimisation table (jmag_optimization_table), Pareto reporting, and efficiency / torque-speed / flux maps as sweeps. Use when the user wants to sweep a parameter, compare design variants, run a DOE, optimise torque/ripple/loss/cost, build a map over operating points, or asks how many runs a study will take.
+description: Sweeps, DOE and optimisation in JMAG. Use to vary a parameter, compare many design variants, run design-table cases, check mesh convergence, optimise torque, ripple, loss or cost, report a Pareto front, build a flux or torque-speed map, or estimate how many runs a study will take.
 ---
 
 # Parametric studies and optimisation
@@ -32,13 +32,12 @@ across variants (`jmag-geometry` labels) so setup and post-processing are reusab
 ## Workflow
 
 1. **Baseline**: one validated study (ladder rungs 1-5 passed). Record its runtime `t1` from
-   `jmag_run` (`seconds`).
+   `jmag_run` (`elapsed_s`).
 2. **Mesh study** (moved from the old recipes): `jmag_duplicate_study` -> `jmag_mesh_size` on
    air gap / teeth -> rerun -> compare torque/inductance; < 1-2 % change means mesh-converged.
    For geometry sweeps also estimate **mesh noise** (below).
-3. **Budget**: `N_cases x t1 / parallel_jobs` (+ re-import time for geometry cases). Ask the
-   user before anything above ~1 hour or ~50 runs; licences limit parallel solves
-   (`jmag_capabilities`).
+3. **Budget**: `N_cases x t1` (`jmag_run_cases` solves one case at a time; + re-import time for
+   geometry cases). Ask the user before anything above ~1 hour or ~50 runs.
 4. **Cases**: `jmag_case_table` (verified on 23.0). Cases are 0-based, case 0 = base case.
    `action='get'` shows parameters, cases, values, `has_result`; `action='set'` with
    `add_parameters` (full names like `'Motion (RotationMotion2D): AngularVelocity'`, short
@@ -49,7 +48,11 @@ across variants (`jmag-geometry` labels) so setup and post-processing are reusab
 5. **Run**: `jmag_run_cases(study, cases?)` - `method='loop'` (verified: SetCurrentCase + Run per
    case, progress and cancel via `jmag_run_status` / `jmag_cancel_run`); `all_cases` and
    `optimization` are unverified. Read case k with `jmag_get_result(..., case=k)` /
-   `jmag_list_results(..., case=k)`. A failed case is data (record why), not a reason to stop.
+   `jmag_list_results(..., case=k)`. A failed case is data (record why), not a reason to stop:
+   the loop goes on, and the final `ok` is false when any case failed, so read `done[].state` per case.
+   **Stop and check:** a case in state `interrupted` has partial results - re-run it with
+   `cases=[...]` as the status hint says, and never put it in the metric table. `jmag_run` solves the current case and
+   replaces its results only (verified on 23.0, 2026-12-21).
 6. **Collect**: one metric table (case, variables, metrics, verdicts); `jmag_compare` for
    pairs, `jmag_plot` for sweeps/maps, `jmag_export_table` for case values.
 7. **Interpret**: effect sizes vs noise, sensitivities, constraints, Pareto front

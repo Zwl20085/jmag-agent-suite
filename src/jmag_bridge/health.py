@@ -10,6 +10,7 @@ inaccurate; *info* = context worth knowing.
 """
 from __future__ import annotations
 
+import bisect
 import cmath
 import math
 import re
@@ -123,10 +124,14 @@ def derive_electrical_frequency(facts: dict) -> dict | None:
     if poles is None:
         pp = _equation_value(facts, POLE_PAIR_EQUATIONS, _is_pole_pairs)
         poles = 2 * pp if pp else None
-    if poles:
-        return {"hz": poles / 2.0 * abs(rpm) / 60.0, "source": "RotationMotion speed and the study's pole equation",
-                "speed_rpm": rpm, "poles": poles}
     src = _source_frequency(facts)
+    if poles:
+        hz = poles / 2.0 * abs(rpm) / 60.0
+        origin = "RotationMotion speed and the study's pole equation"
+        if src and abs(src[0] - hz) > 1e-6 * hz:  # slip machine, or a source left at another frequency
+            origin += (f"; circuit source '{src[1]}' runs at {src[0]:g} Hz instead: for an induction machine the stator "
+                       "quantities have the source frequency")
+        return {"hz": hz, "source": origin, "speed_rpm": rpm, "poles": poles}
     if src:
         implied = 2 * 60.0 * src[0] / abs(rpm)
         whole = round(implied)
@@ -245,11 +250,11 @@ def preflight(facts: dict, electrical_frequency_hz: float | None = None) -> list
         dt = step.get("TimeStep") if step.get("StepType") == 0 else None
         if electrical_frequency_hz and dt:
             spp = 1.0 / (float(electrical_frequency_hz) * float(dt))
-            if spp < THRESHOLDS["min_steps_per_period"]:
+            if spp < THRESHOLDS["min_steps_per_period"] * (1 - 1e-6):   # 1/(f dt) carries float rounding
                 out.append(_f("warning", "COARSE_TIME_STEP",
                               f"only {spp:.1f} steps per electrical period", "use >= 30-60 steps/period for EMF and torque"))
             span = float(dt) * (int(n) - 1) * float(electrical_frequency_hz) if n else 0
-            if span < 1.0:
+            if span < 1.0 - 1e-6:                      # exactly one period can come out as 0.999...9
                 out.append(_f("warning", "SHORT_SPAN", f"simulated span is {span:.2f} electrical periods",
                               "simulate >= 1 period (more if the transient start matters)"))
         motion = [c for c in conds if c["type"] == "RotationMotion"]
@@ -293,15 +298,75 @@ def waveform_stats(y: Sequence[float]) -> dict:
     return st
 
 
+def _interp(x: Sequence[float], y: Sequence[float], t: float) -> float:
+    """4-point (cubic) Lagrange interpolation in increasing x; exact at the samples. Linear interpolation would lose
+    5 % of a 6th-harmonic torque ripple sampled 60 times per period (relative error (6*2 pi/60)^2 / 8)."""
+    k = min(max(bisect.bisect_left(x, t) - 2, 0), max(len(x) - 4, 0))
+    xs, ys = x[k:k + 4], y[k:k + 4]
+    out = 0.0
+    for i, (xi, yi) in enumerate(zip(xs, ys)):
+        w = 1.0
+        for j, xj in enumerate(xs):
+            if j != i:
+                w *= (t - xj) / (xi - xj)
+        out += w * yi
+    return out
+
+
+def _rounding(dt: float, period: float) -> float:
+    """Mismatch between the data and the stated period that comes from a time step or frequency given in rounded
+    figures (f = 33.3 Hz: 0.1 % of the period), not from missing data: 0.1 step or 0.3 % of the period, never more than
+    half a step."""
+    return min(0.5 * dt, max(0.1 * dt, 3e-3 * period))
+
+
+def _period_grid(x: Sequence[float], period: float) -> tuple[int, list[float]] | None:
+    """Uniform grid (both ends included) over the last period of x.
+
+    Returns (index, []) when the samples x[index:] already are that grid, (-1, times) when the signal must be
+    interpolated onto it (period not a whole number of steps - JMAG retimes steps for the slide mesh - or steps that
+    are not uniform), None when x does not reach back one period (within _rounding)."""
+    n = len(x)
+    if n < 3 or period <= 0 or any(b <= a for a, b in zip(x, x[1:])):
+        return None
+    t0 = x[-1] - period
+    j = bisect.bisect_left(x, t0)
+    if j >= n - 1:
+        return None                                    # less than one step per period
+    dt = (x[-1] - x[j]) / (n - 1 - j)
+    tol = 1e-3 * dt
+    if j > 0 and t0 - x[j - 1] <= tol:
+        j -= 1
+    if t0 < x[0] - _rounding(dt, period):
+        return None
+    if abs(x[j] - t0) <= tol and all(abs(x[k] - (t0 + (k - j) * period / (n - 1 - j))) <= tol
+                                                    for k in range(j, n)):
+        return j, []
+    m = max(4, math.ceil(period / dt - 1e-3))
+    return -1, [t0 + k * period / m for k in range(m + 1)]
+
+
+def _on_grid(x: Sequence[float], y: Sequence[float], grid: tuple[int, list[float]]) -> list[float]:
+    j, times = grid
+    return list(y[j:]) if j >= 0 else [_interp(x, y, t) for t in times]
+
+
 def last_period(x: Sequence[float], y: Sequence[float], period: float) -> tuple[list[float], list[float]]:
-    """Samples of the last full period, endpoint excluded (assumes uniform steps)."""
+    """Uniform samples of the last full period, first endpoint excluded (ready for `harmonics`).
+
+    A period that is not a whole number of steps, or non-uniform steps, is interpolated onto a uniform grid of
+    exactly one period: rounding the period to whole samples leaks the fundamental into every order (0.8 % too many
+    samples read as several % EMF THD). Data holding exactly one period without its repeated end point is returned
+    whole. Data shorter than one period gives ([], []): no spectrum or period mean can be stated from it."""
     if len(x) < 3 or period <= 0:
         return list(x), list(y)
-    dt = x[1] - x[0]
-    m = int(round(period / dt)) if dt > 0 else 0
-    if m < 2 or m >= len(x):
-        return list(x), list(y)
-    return list(x[-m:]), list(y[-m:])
+    grid = _period_grid(x, period)
+    if grid is None:
+        span, dt = x[-1] - x[0], (x[-1] - x[0]) / (len(x) - 1)
+        whole = dt > 0 and abs(span + dt - period) <= _rounding(dt, period)
+        return (list(x), list(y)) if whole else ([], [])
+    j, times = grid
+    return (list(x[j + 1:]) if j >= 0 else times[1:]), _on_grid(x, y, grid)[1:]
 
 
 def harmonics(y: Sequence[float], orders: int = 15) -> dict:
@@ -312,7 +377,7 @@ def harmonics(y: Sequence[float], orders: int = 15) -> dict:
     amps = []
     for k in range(0, min(orders, n // 2) + 1):
         s = sum(y[i] * cmath.exp(-2j * math.pi * k * i / n) for i in range(n))
-        amps.append(abs(s) / n * (1 if k == 0 else 2))
+        amps.append(abs(s) / n * (1 if k == 0 or 2 * k == n else 2))   # DC and Nyquist have no mirror bin
     fund = amps[1] if len(amps) > 1 else 0.0
     out = {"dc": amps[0], "fundamental": fund, "amplitudes": amps}
     # THD only means something for AC quantities (EMF, current, flux); torque is DC + 6k harmonics.
@@ -323,13 +388,19 @@ def harmonics(y: Sequence[float], orders: int = 15) -> dict:
 
 def periodicity(x: Sequence[float], y: Sequence[float], period: float) -> dict | None:
     """Compare the last period with the one before it (steady-state indicator)."""
-    if len(x) < 3:
+    grid = _period_grid(x, period)
+    if grid is None:
         return None
-    dt = x[1] - x[0]
-    m = int(round(period / dt)) if dt > 0 else 0
-    if m < 2 or 2 * m > len(y):
+    a = _on_grid(x, y, grid)[1:]
+    prev_end = x[-1] - period
+    m = len(a)
+    if grid[0] >= 0 and grid[0] >= m - 1 and all(
+            abs(x[-1 - k] - period - x[-1 - k - m]) <= 2e-3 * period / m for k in range(m)):
+        b = list(y[-2 * m:-m])                         # both periods lie on the samples
+    elif prev_end - period * (1 - 1.0 / m) >= x[0] - 1e-3 * period / m:
+        b = [_interp(x, y, prev_end - period + (k + 1) * period / m) for k in range(m)]
+    else:
         return None
-    a, b = y[-m:], y[-2 * m:-m]
     scale = max(max(abs(v) for v in a), 1e-15)
     diff = max(abs(p - q) for p, q in zip(a, b)) / scale
     return {"max_rel_diff_last_two_periods": diff, "steady": diff < THRESHOLDS["steady_rel"]}
@@ -343,6 +414,9 @@ def kvl_residual(t: Sequence[float], i: Sequence[float], v: Sequence[float], psi
 
     A small residual proves circuit polarity, connectivity and the FEM-coil link.
     """
+    if not all(finite(q) for q in (t, i, v, psi)):      # max() skips NaN: a broken waveform must not pass
+        return {"max_abs_residual_V": None, "max_rel_residual": None, "ok": False,
+                "reason": "time, current, voltage or flux linkage contains NaN / Inf"}
     res = [abs(resistance * i[k] + (psi[k] - psi[k - 1]) / (t[k] - t[k - 1]) - v[k]) for k in range(1, len(t))]
     vmax = max((abs(x) for x in v), default=0.0) or 1e-15
     rel = max(res) / vmax if res else None
@@ -352,6 +426,11 @@ def kvl_residual(t: Sequence[float], i: Sequence[float], v: Sequence[float], psi
 def inductance_consistency(flux_linkages: Sequence[float], currents: Sequence[float], energy: float) -> dict:
     """Linear-circuit identity W = 1/2 sum(i_k psi_k). Holds closely unless iron saturates."""
     w_flux = 0.5 * sum(i * p for i, p in zip(currents, flux_linkages))
+    if not any(currents) or (w_flux == 0.0 and energy == 0.0):
+        return {"energy_from_fields_J": energy, "energy_from_flux_J": w_flux, "rel_diff": None, "ok": False,
+                "unverified": True,
+                "reason": "every coil current is zero or nothing is excited: the identity W = 1/2 sum(i psi) says "
+                          "nothing here (magnet-only fields do not obey it); check a step / case with current"}
     rel = abs(w_flux - energy) / max(abs(energy), 1e-15)
     return {"energy_from_fields_J": energy, "energy_from_flux_J": w_flux, "rel_diff": rel,
             "ok": rel < THRESHOLDS["energy_rel"]}
@@ -365,26 +444,49 @@ def power_balance(t: Sequence[float], currents: dict, fluxes: dict, torque: Sequ
     stored magnetic energy returns to the same value after one period. Agreement within a few percent proves
     that torque, flux linkage, winding layout and motion are mutually consistent.
     """
-    _, tt = last_period(t, list(t), period)
-    m = len(tt)
-    if m < 4:
-        return {"ok": False, "reason": "need at least one electrical period of samples"}
+    def unjudged(reason: str, **numbers: float) -> dict:
+        return {**numbers, "ok": False, "unverified": True, "reason": reason}
+
+    if not currents:
+        return unjudged("no coil appears in both the current and the flux-linkage table")
     n = len(t)
-    p_em = []
-    for k in range(n - m, n):
-        s = 0.0
-        for name, i in currents.items():
-            psi = fluxes[name]
-            s += i[k] * (psi[k] - psi[k - 1]) / (t[k] - t[k - 1])
-        p_em.append(s)
+    if any(len(q) != n for q in (torque, *currents.values(), *(fluxes[c] for c in currents))):
+        return unjudged("current, flux-linkage and torque tables have different numbers of steps")
+    grid = _period_grid(t, period)
+    if grid is None:
+        return unjudged("need at least one electrical period of samples (plus the step before it)")
+    m = (len(grid[1]) or n - grid[0]) - 1
+    if m < 4:
+        return unjudged("need at least 4 steps per electrical period")
+    h = period / m
+    # Mid-point rule: mean of i over a step times delta psi. i[k] * delta psi (backward) adds the numerical loss
+    # sum(delta i * delta psi) / 2, i.e. omega*dt/2 (5 % at 60 steps per period) of the *reactive* power, which
+    # fails a correct field-weakening point; the mid-point sum of a stored-energy term over a period is zero.
+    p_e = s_app = 0.0
+    for name, i in currents.items():
+        ig, pg = _on_grid(t, i, grid), _on_grid(t, fluxes[name], grid)
+        im = [(a + b) / 2 for a, b in zip(ig, ig[1:])]
+        e = [(b - a) / h for a, b in zip(pg, pg[1:])]
+        p_e += sum(a * b for a, b in zip(im, e)) / m
+        s_app += math.sqrt(sum(a * a for a in im) * sum(b * b for b in e)) / m
     omega = speed_rpm * 2 * math.pi / 60.0
-    t_mean = sum(torque[n - m:n]) / m
+    t_mean = sum(_on_grid(t, torque, grid)[1:]) / m
     p_mech = t_mean * omega
-    p_e = sum(p_em) / m
+    numbers = {"mean_torque_Nm": t_mean, "mechanical_power_W": p_mech, "electromagnetic_power_W": p_e,
+               "apparent_power_VA": s_app, "samples": m}
+    if all(v == 0.0 for i in currents.values() for v in i):
+        return unjudged("all coil currents are zero (open circuit / cogging run): there is no electrical power to "
+                        "balance; run the check on a load point", **numbers)
+    if s_app == 0.0 and p_mech == 0.0:
+        return unjudged("flux linkage and torque are zero at every step: there is no power to balance (is the coil "
+                        "linked to the circuit, and is this the right case?)", **numbers)
+    if max(abs(p_e), abs(p_mech)) < 0.01 * s_app:
+        return unjudged("the active power is below 1 % of the apparent power (current almost purely on the d axis): "
+                        "its relative error is not meaningful; run the check on a point with torque", **numbers)
     ref = max(abs(p_e), abs(p_mech), 1e-12)
     rel = abs(p_e - p_mech) / ref
     return {"mean_torque_Nm": t_mean, "mechanical_power_W": p_mech, "electromagnetic_power_W": p_e,
-            "rel_diff": rel, "ok": rel < THRESHOLDS["power_balance_rel"], "samples": m,
+            "rel_diff": rel, "ok": rel < THRESHOLDS["power_balance_rel"], "samples": m, "apparent_power_VA": s_app,
             "note": "difference = eddy-current losses in conducting parts + discretisation; sign: + = motoring"}
 
 
@@ -529,6 +631,7 @@ def postflight(run_info: dict, convergence: dict | None = None, tables: dict | N
                       f"{convergence.get('steps_at_iteration_limit', [])[:10]}",
                       "results at those steps are less accurate"))
     period = 1.0 / electrical_frequency_hz if electrical_frequency_hz else None
+    unsteady: list[str] = []
     for title, tb in (tables or {}).items():
         cols = tb.get("columns", {})
         if title.lower().startswith(("circuit current", "line current")) and cols:
@@ -560,9 +663,15 @@ def postflight(run_info: dict, convergence: dict | None = None, tables: dict | N
             low = title.lower()
             if period and len(ys) > 4 and low.startswith(("torque", "coil flux", "fem coil flux", "circuit current")):
                 p = periodicity(tb["x"], ys, period)
+                if p is None and tb.get("x_name") == "time" and title not in unsteady:
+                    unsteady.append(title)
                 if p and not p["steady"]:
                     # torque and flux linkage feed every reported number: warning; currents settle slower: info
                     out.append(_f("info" if low.startswith("circuit current") else "warning", "NOT_STEADY",
                                   f"{title} / {col}: last two periods differ by {100 * p['max_rel_diff_last_two_periods']:.1f}%",
                                   "simulate more periods or use time-periodic (TP-EEC) settings"))
+    if unsteady:
+        out.append(_f("info", "STEADY_NOT_CHECKED",
+                      f"NOT_STEADY was not checked for {unsteady}: the results hold less than two electrical periods",
+                      "simulate >= 2 periods to prove the last one is steady state"))
     return out

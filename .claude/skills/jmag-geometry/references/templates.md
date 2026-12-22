@@ -138,7 +138,7 @@ the surface, optional radial (centre) ribs`.
   working gap air between plunger and stop (a closed face -> label and suppress or give `Air`).
 - Stroke is a geometry parameter: regenerate the DXF per position (robust) rather than moving
   the plunger with a motion condition (translation motion has no verified recipe).
-- Which axis JMAG's axisymmetric studies (`StaticAX` etc., listed by `jmag_create_study`) use as the
+- Which axis JMAG's axisymmetric studies (`StaticAX` etc., listed by `jmag_capabilities`) use as the
   symmetry axis is **unverified on 23.0**: check with `jmag_docs_search("axisymmetric")` and
   confirm by comparing a coil's flux linkage with `N^2 mu0 A / l` for an air-cored case.
 

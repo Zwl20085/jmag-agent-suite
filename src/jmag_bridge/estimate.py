@@ -41,6 +41,14 @@ def _poles(poles: Any) -> int:
     return p
 
 
+def _count(name: str, v: Any) -> int:
+    """A positive whole number; 12.7 slots is an input error, not 12 slots."""
+    x = _pos(name, v)
+    if not x.is_integer():
+        raise ValueError(f"{name} must be a whole number, got {v!r}")
+    return int(x)
+
+
 def _frac(name: str, v: Any) -> float:
     x = _pos(name, v)
     if x > 1:
@@ -74,7 +82,7 @@ def airgap_flux_density(Br: float, magnet_mm: float, airgap_mm: float, mu_r: flo
     Br [T] at operating temperature, magnet_mm = radial magnet thickness hm, airgap_mm = mechanical gap g
     (add a retaining sleeve to g), carter = Carter factor (see kind 'carter_factor'), leakage = flux leakage
     factor (0.85-0.98 for SPM).
-    Example: Br=1.2, hm=4, g=1 -> ~0.88 T.
+    Example: Br=1.2, hm=4, g=1 -> 0.903 T (0.95 * 1.2 * 4 / 5.05).
     """
     br, hm, g = _pos("Br", Br), _pos("magnet_mm", magnet_mm), _pos("airgap_mm", airgap_mm)
     mr, kc, kl = _pos("mu_r", mu_r), _pos("carter", carter), _frac("leakage", leakage)
@@ -94,7 +102,8 @@ def winding_factor(slots: int, poles: int, phases: int = 3, layers: int = 2, coi
                    harmonics: int = 13) -> dict:
     """kw1 and harmonic winding factors from the star of slots (see jmag_winding_plan for the full layout)."""
     from . import winding
-    p = winding.plan(int(slots), int(poles), int(phases), int(layers), coil_pitch, harmonics=harmonics)
+    p = winding.plan(_count("slots", slots), _poles(poles), _count("phases", phases), _count("layers", layers), coil_pitch,
+                     harmonics=harmonics)
     return _out("winding_factor", p["kw1"], "-", "kw_nu = |sum of signed conductor phasors at nu*pp| / conductors per phase",
                 ["star of slots, 2m phase belts", "no skew (multiply by the skew factor if skewed)"], 0,
                 winding_factors=p["winding_factors"], q=p["q"], coil_pitch=p["coil_pitch"])
@@ -171,7 +180,7 @@ def magnetizing_inductance(turns_per_phase: float, kw1: float, bore_mm: float, s
     """
     n, k = _pos("turns_per_phase", turns_per_phase), _frac("kw1", kw1)
     d, l, g = _pos("bore_mm", bore_mm) * MM, _pos("stack_mm", stack_mm) * MM, _pos("g_eff_mm", g_eff_mm) * MM
-    pp, m = _poles(poles) / 2, int(_pos("phases", phases))
+    pp, m = _poles(poles) / 2, _count("phases", phases)
     lm = m / math.pi * MU0 * (n * k) ** 2 * d * l / (pp ** 2 * g)
     return _out("magnetizing_inductance", lm, "H", "Lm = (m/pi) mu0 (N kw1)^2 D L / (pp^2 g_eff)",
                 ["infinitely permeable iron", "uniform effective gap", "fundamental only (no slot/end leakage)"], 15)
@@ -230,7 +239,7 @@ def tooth_yoke_flux_density(Bg: float, bore_mm: float, slots: int, poles: int, t
     teeth 1.5-1.9 T, yoke 1.2-1.6 T.
     """
     b, d = _pos("Bg", Bg), _pos("bore_mm", bore_mm)
-    q, p = int(_pos("slots", slots)), _poles(poles)
+    q, p = _count("slots", slots), _poles(poles)
     wt, hy = _pos("tooth_width_mm", tooth_width_mm), _pos("yoke_height_mm", yoke_height_mm)
     a, kfe = _frac("pole_arc_ratio", pole_arc_ratio), _frac("stacking_factor", stacking_factor)
     ts, tp = math.pi * d / q, math.pi * d / p
@@ -284,7 +293,7 @@ def copper_loss(current_rms: float, turns_per_phase: float, conductor_area_mm2: 
     """
     i, n = _pos("current_rms", current_rms, True), _pos("turns_per_phase", turns_per_phase)
     ac, l = _pos("conductor_area_mm2", conductor_area_mm2) * MM ** 2, _pos("stack_mm", stack_mm) * MM
-    m, a = int(_pos("phases", phases)), int(_pos("parallel_paths", parallel_paths))
+    m, a = _count("phases", phases), _count("parallel_paths", parallel_paths)
     assumptions = ["DC resistance (no skin/proximity effect)", f"{material} at {temperature_C} C"]
     if end_winding_mm is None:
         if bore_mm is None or coil_pitch_slots is None or slots is None:
@@ -322,11 +331,11 @@ def step_plan(rpm: float, poles: int, steps_per_period: int = 60, periods: float
     f = electrical_frequency(rpm, poles)["value"]
     if f <= 0:
         raise ValueError("rpm must be > 0 for a transient step plan")
-    spp = int(_pos("steps_per_period", steps_per_period))
+    spp = _count("steps_per_period", steps_per_period)
     per = _pos("periods", periods)
     pp = _poles(poles) // 2
     dt = 1 / (f * spp)
-    total = int(math.ceil(spp * per)) + 1
+    total = int(math.ceil(spp * per - 1e-6)) + 1
     deg_step = 360.0 / (pp * spp)
     div = pp * spp
     while div < 360:
@@ -335,7 +344,7 @@ def step_plan(rpm: float, poles: int, steps_per_period: int = 60, periods: float
                "mech_deg_per_step": deg_step, "slide_mesh_divisions_360deg": div,
                "set_step_call": {"steps": total, "time_step": dt}}
     if slots:
-        q = int(_pos("slots", slots))
+        q = _count("slots", slots)
         cog = 360.0 / math.lcm(q, 2 * pp)
         d["cogging_period_mech_deg"] = cog
         d["steps_per_cogging_period"] = cog / deg_step

@@ -1,5 +1,71 @@
 # Changelog
 
+## Unreleased
+
+Audit of the whole package (worker, server, analytic layer, post-processing, skills), then a live pass on
+JMAG-Designer 23.0 (self-test, `examples/spm_motor`, `tests/live`, 2026-12-21; numbers in `docs/jmag-facts.md`).
+
+### Changed (behaviour you may notice)
+
+- A misspelt argument name is refused (`error.type: UnknownArgument`, "nothing was run", the closest name and the
+  tool's argument list). The MCP SDK dropped it silently: `jmag_run(study, wait=3)` ran with the default wait.
+- Needs `mcp>=1.27` (was 1.10): up to 1.21.0 the SDK fails at import with the pydantic that pip installs today, and up to
+  1.26 the server stayed alive when its client disconnected during a tool call.
+- `jmag_run(overwrite=true)` deletes the results of the current design-table case only, not of every case.
+- `jmag_run_cases` answers `ok: false` when any case failed, was cancelled or interrupted.
+- After `jmag_cancel_run`, `jmag_run_status` says `cancelled: true` and `ok: false`, whatever JMAG reports.
+- `jmag_physics_check` has a third verdict, `UNVERIFIED` (`passed: false`): zero current, less than one period or
+  almost no active power cannot prove or disprove an invariant.
+- Power balance uses the mid-point rule. The backward rule booked omega dt / 2 of the reactive power as loss and could
+  fail a correct field-weakening point. Last-period means, harmonics and THD interpolate onto exactly one period when
+  the period is not a whole number of steps, and are left out when the data holds less than one period.
+- New post-check codes: CHECK_NOT_RUN and CHECK_PARTIAL (a read failed: never a silent PASS), STEADY_NOT_CHECKED.
+- A part name carried by several parts is refused as ambiguous; `jmag_rename_parts` takes ids and points to fix it.
+- `jmag_set_step`: `time_step` together with `end_time` is refused; `steps` alone keeps the step type.
+- `jmag_circuit_quick` needs an explicit `amplitude` and, for a sine, `frequency`; it checks the whole request before
+  it creates anything. So do `jmag_circuit_add`, the FEM-coil tools and `jmag_set_properties` (unknown name = nothing
+  applied).
+- `jmag_save_project(path)` refuses another existing project unless `overwrite=true`; output paths with the extension
+  of another file type are refused, so a mistyped path cannot overwrite a project or a DXF.
+- `jmag_dialogs` looks at the connected JMAG and its Geometry Editor; `pid=0` = every JMAG on the machine.
+- `jmag_winding_plan`: q = 1/2 machines (12s/8p, 9s/6p) default to tooth coils (`y = 1`, same kw1). The sector note no
+  longer tells you to multiply by the sector count: JMAG reports full-model values (measured for a 3D Static sector).
+- `jmag_quit(save=true)` may take 600 s (was 120 s; a save of 119.9 s was logged).
+
+### Fixed
+
+- Cancel: a process query that failed was read as "no solver left" and reported as `solver_stopped_verified: true`. It
+  is now unknown (`solver_query_error`), the stop counts as not verified, and `jmag_run_status` says `state: unknown`.
+- Progress counted the steps of an earlier run when the solver appended to its monitor file (after a crash mid-solve).
+- Two parallel `jmag_run` calls could both pass the "already running" test; a finishing run froze the event loop.
+- An exception inside a tool reached the client as "Error executing tool" without its text; it is now an envelope with a
+  hint. NaN / Inf become null instead of invalid JSON.
+- `jmag_cancel_run`: the runner is kept for up to 120 s (was 30 s) while Designer returns from the stopped run; ending it
+  earlier can crash Designer. The stop goes on when the client gives up on the call, and a second call joins it.
+- A dead Designer is reported as `JmagCrashed` also when its calls merely returned nothing.
+- Failed set-ups no longer leave half-configured conditions, circuits or materials behind; a failed image or table export
+  no longer passes off the previous file as the new one; `jmag_quit(save=true)` does not close JMAG when the save failed.
+- `jmag_new_project` / `jmag_open_project` / Save As check that JMAG really switched to the requested file.
+- Non-ASCII project paths and window titles on a non-UTF-8 Windows; STEP names in GBK / Shift-JIS; DXF outlines with
+  touching arcs, and a warning where edges cross; repeated part, column and image names in results, comparisons and reports.
+- `jmag_cleanup` leaves a Geometry Editor you started by hand alone.
+- `examples/spm_motor`: the element count was always null; `AutoDivision: 0` keeps the configured 121 steps (JMAG
+  rewrote them to 129).
+
+### Added
+
+- `jmag_status`: `worker.busy` (`op`, `for_s`) while a long call runs, instead of blocking behind it.
+- `jmag_cancel_run`: `designer_alive`. `jmag_cleanup`: `kept_modeller_pids`. `jmag_dxf_inspect`: `diagnostics.crossings`.
+- `jmag_dialogs(pid=...)`, `jmag_save_project(overwrite=...)`; unit warnings for B-H tables; checks a run could not make
+  are listed (`checks_missing`, "NOT JUDGED" in reports).
+- Skills: shorter descriptions, the new codes and verdicts, blocking times, stop-and-check steps.
+
+### Known
+
+- A client that kills the server's process tree during a solve (the MCP Python client does on exit) takes Designer down
+  when the solve ends. Save first; a normal disconnect is safe.
+
+
 ## 0.4.1 (2026-11-09)
 
 Live verification of the 0.4.0 "unverified live" items on JMAG-Designer 23.0 (examples/spm_motor, 12s/4p SPM,
