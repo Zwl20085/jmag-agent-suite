@@ -7,15 +7,20 @@ draft labels JSON (schema: jmag-geometry/references/labels-schema.md) whose role
 Entities: LINE, ARC, CIRCLE, LWPOLYLINE and POLYLINE/VERTEX (bulges become arcs). Lines/arcs that end on another
 line/arc (T-junctions) are split there, duplicate edges are merged, and the planar faces of the edge graph are the
 regions; a loop nested inside another region (shaft bore, magnet pocket) is subtracted as a hole.
-Not handled: edges that cross without an end point at the crossing, SPLINE/ELLIPSE/blocks (reported as skipped).
+Not handled: edges that cross without an end point at the crossing (warned: "crossings"), SPLINE/ELLIPSE/blocks (reported as skipped).
 """
 from __future__ import annotations
 
 import math
+import re
 from collections import Counter
 from typing import Any
 
 ARC_SEG_DEG = 1.0          # arc sampling for areas/centroids (area error ~0.005 % of an arc sector)
+
+
+#: $INSUNITS codes other than mm (4) and inch (1) met in CAD exports: name, factor to mm.
+_TO_MM = {2: ("feet", 304.8), 5: ("cm", 10.0), 6: ("m", 1000.0), 13: ("micrometres", 1e-3)}
 
 
 class DxfReadError(ValueError):
@@ -27,7 +32,7 @@ class DxfReadError(ValueError):
 # =========================================================================== parsing
 
 def _pairs(text: str) -> list[tuple[int, str]]:
-    lines = text.splitlines()
+    lines = re.split(r"\r\n|\n|\r", text)     # not splitlines(): it also breaks at \x0c, \x85, U+2028 inside a text value
     out = []
     for k in range(0, len(lines) - 1, 2):
         try:
@@ -141,6 +146,13 @@ def parse(text: str) -> tuple[list[tuple], dict]:
         f = lambda code, dflt=0.0: float(_get(d, code, dflt))  # noqa: E731
         ext = _extrusion(d) if typ in ("ARC", "CIRCLE", "LWPOLYLINE", "POLYLINE") else "z"
         new: list[tuple] = []
+        if str(_get(d, 67, "0")).strip() == "1":      # layout frames / title blocks are not model geometry
+            if typ != "SEQEND":
+                skipped[f"{typ} (paper space)"] += 1
+            k += 1
+            while typ == "POLYLINE" and k < len(ents) and ents[k][0] == "VERTEX":
+                k += 1
+            continue
         if ext == "other":
             skipped[f"{typ} (non-Z extrusion)"] += 1
             if typ == "POLYLINE":
@@ -172,6 +184,9 @@ def parse(text: str) -> tuple[list[tuple], dict]:
             k += 1
             while k < len(ents) and ents[k][0] == "VERTEX":
                 vd = ents[k][1]
+                if int(float(_get(vd, 70, 0))) & 16:  # control frame of a curve- / spline-fit polyline: not on the curve
+                    k += 1
+                    continue
                 pts.append((float(_get(vd, 10, 0.0)), float(_get(vd, 20, 0.0))))
                 bul.append(float(_get(vd, 42, 0.0)))
                 k += 1
@@ -313,32 +328,127 @@ def _split(prims: list[tuple], tol: float) -> list[tuple]:
     return out
 
 
+def _length(p: tuple) -> float:
+    if p[0] == "line":
+        return math.hypot(p[2][0] - p[1][0], p[2][1] - p[1][1])
+    return p[2] * math.radians(_sweep(p[3], p[4]))
+
+
+def _leaving(p: tuple, s: list[tuple]) -> list[tuple[float, float]]:
+    """(tangent angle, curvature; left turn positive) with which p leaves its start, and - reversed - its end."""
+    if p[0] == "line":
+        a = math.atan2(s[1][1] - s[0][1], s[1][0] - s[0][0])
+        return [(a, 0.0), (a + math.pi, 0.0)]
+    a0, a1 = math.radians(p[3]), math.radians(p[3] + _sweep(p[3], p[4]))
+    return [(a0 + math.pi / 2, 1.0 / p[2]), (a1 - math.pi / 2, -1.0 / p[2])]
+
+
+def _ccw_order(hs: list[int], leave: list[tuple[float, float]]) -> list[int]:
+    """Half edges around a node counter-clockwise. Edges leaving with one tangent (touching arcs, an arc running into
+    a line) are ordered by curvature: chords of 1-degree samples cannot tell two touching arcs apart."""
+    same = 1e-3     # rad; coordinates written with 5-6 decimals and snapped nodes turn a tangent by up to ~1e-4
+    ang = {h: leave[h][0] % (2 * math.pi) for h in hs}
+    ang = {h: a - 2 * math.pi if a > 2 * math.pi - same else a for h, a in ang.items()}
+    out: list[list[int]] = []
+    for h in sorted(hs, key=lambda h: ang[h]):
+        if out and ang[h] - ang[out[-1][0]] <= same:
+            out[-1].append(h)
+        else:
+            out.append([h])
+    return [h for group in out for h in sorted(group, key=lambda h: leave[h][1])]
+
+
+def _crossings(prims: list[tuple], tol: float, limit: int = 20) -> list[tuple]:
+    """Points where two edges cross although neither ends there (at most `limit`): the face search ignores them."""
+    boxes = []
+    for p in prims:
+        sm = _samples(p)
+        pad = tol + (p[2] * (1 - math.cos(math.radians(ARC_SEG_DEG))) if p[0] == "arc" else 0.0)
+        xs, ys = [q[0] for q in sm], [q[1] for q in sm]
+        boxes.append((min(xs) - pad, max(xs) + pad, min(ys) - pad, max(ys) + pad, p))
+    boxes.sort(key=lambda b: b[0])
+    out: list[tuple] = []
+    active: list[tuple] = []
+    for b in boxes:
+        active = [a for a in active if a[1] >= b[0]]
+        for a in active:
+            if a[2] > b[3] or b[2] > a[3]:
+                continue
+            for q in _meet(a[4], b[4], 2 * tol):
+                inner = all(t is not None and min(t, 1 - t) * _length(p) > 2 * tol
+                            for p in (a[4], b[4]) for t in [_param(p, q, tol)])
+                if inner and all(math.hypot(q[0] - o[0], q[1] - o[1]) > tol for o in out):
+                    out.append(q)
+                    if len(out) >= limit:
+                        return out
+        active.append(b)
+    return out
+
+
+def _meet(p: tuple, q: tuple, depth: float) -> list[tuple]:
+    """Transversal intersections of the carrier lines / circles of two primitives. Contacts that reach less than
+    `depth` (a length) into each other are touches: rounded coordinates make a tangent pair overlap by that much, and
+    the two "intersections" lie sqrt(r * overlap) apart, far more than any point tolerance."""
+    if p[0] == "arc" and q[0] == "line":
+        p, q = q, p
+    if p[0] == "line":
+        (ax, ay), (bx, by) = p[1], p[2]
+        dx, dy = bx - ax, by - ay
+        n = math.hypot(dx, dy)
+        if n == 0:
+            return []
+        dx, dy = dx / n, dy / n
+        if q[0] == "line":
+            ex, ey = q[2][0] - q[1][0], q[2][1] - q[1][1]
+            det = dx * ey - dy * ex
+            if abs(det) <= 1e-9 * math.hypot(ex, ey):
+                return []
+            t = ((q[1][0] - ax) * ey - (q[1][1] - ay) * ex) / det
+            return [(ax + t * dx, ay + t * dy)]
+        cx, cy, r = q[1][0], q[1][1], q[2]
+        t0 = (cx - ax) * dx + (cy - ay) * dy
+        h = abs((cx - ax) * dy - (cy - ay) * dx)
+        if h >= r - depth:
+            return []
+        w = math.sqrt(r * r - h * h)
+        return [(ax + t * dx, ay + t * dy) for t in (t0 - w, t0 + w)]
+    (x0, y0), r0, (x1, y1), r1 = p[1], p[2], q[1], q[2]
+    d = math.hypot(x1 - x0, y1 - y0)
+    if d <= 1e-9 * max(r0, r1) or d >= r0 + r1 - depth or d <= abs(r0 - r1) + depth:
+        return []
+    a = (d * d + r0 * r0 - r1 * r1) / (2 * d)
+    h = math.sqrt(max(r0 * r0 - a * a, 0.0))
+    ux, uy = (x1 - x0) / d, (y1 - y0) / d
+    return [(x0 + a * ux - s * h * uy, y0 + a * uy + s * h * ux) for s in (1, -1)]
+
+
 def _faces(prims: list[tuple], tol: float) -> tuple[list[dict], int]:
     """Planar faces of the edge graph: [{"poly", "area" (signed), "layers"}], plus the count of open ends."""
     edges = []
     pts = []
     for p in prims:
         s = _samples(p)
-        edges.append((s, p[-1], _mid(p)))
+        edges.append((s, p[-1], _mid(p), p))
         pts += [s[0], s[-1]]
     nodes, idx = _snap(pts, tol)
     seen = set()
     half: list[tuple[int, int, list[tuple], str]] = []      # (from, to, samples, layer)
-    for k, (s, layer, mid) in enumerate(edges):
+    leave: list[tuple[float, float]] = []                   # per half edge: tangent angle at its start, left curvature
+    for k, (s, layer, mid, p) in enumerate(edges):
         u, v = idx[2 * k], idx[2 * k + 1]
         key = (min(u, v), max(u, v), round(mid[0] / tol), round(mid[1] / tol))
-        if key in seen or (u == v and len(s) <= 2):
+        if key in seen or (u == v and _length(p) <= 4 * tol):
             continue
         seen.add(key)
         s = [nodes[u]] + s[1:-1] + [nodes[v]]
         half.append((u, v, s, layer))
         half.append((v, u, s[::-1], layer))
+        leave += _leaving(p, s)
     out_at: dict[int, list[int]] = {}
     for h, (u, _, s, _) in enumerate(half):
         out_at.setdefault(u, []).append(h)
-    ang = {h: math.atan2(half[h][2][1][1] - half[h][2][0][1], half[h][2][1][0] - half[h][2][0][0]) for h in range(len(half))}
     for u in out_at:
-        out_at[u].sort(key=lambda h: ang[h])
+        out_at[u] = _ccw_order(out_at[u], leave)
     open_ends = sum(1 for u, hs in out_at.items() if len(hs) == 1)
     used = [False] * len(half)
     faces = []
@@ -362,11 +472,26 @@ def _faces(prims: list[tuple], tol: float) -> tuple[list[dict], int]:
     return faces, open_ends
 
 
+def _dist(q: tuple, poly: list[tuple]) -> float:
+    """Distance from q to the closed polygon outline."""
+    best = math.inf
+    for (x0, y0), (x1, y1) in zip(poly, poly[1:] + poly[:1]):
+        dx, dy = x1 - x0, y1 - y0
+        L2 = dx * dx + dy * dy
+        t = min(1.0, max(0.0, ((q[0] - x0) * dx + (q[1] - y0) * dy) / L2)) if L2 else 0.0
+        best = min(best, math.hypot(q[0] - x0 - t * dx, q[1] - y0 - t * dy))
+    return best
+
+
 def _interior_point(outer: list[tuple], holes: list[list[tuple]], guess: tuple) -> tuple:
     def ok(p: tuple) -> bool:
         return _inside(p, outer) and not any(_inside(p, h) for h in holes)
 
-    if ok(guess):
+    # the centroid is only used when it keeps clear of every edge: a thin sector's centroid can lie a hair inside its
+    # inner arc, where a pick by position may take the neighbour
+    size = abs(_area_centroid(outer)[0]) - sum(abs(_area_centroid(h)[0]) for h in holes)
+    edge = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for p in [outer] + holes for a, b in zip(p, p[1:] + p[:1]))
+    if ok(guess) and min(_dist(guess, p) for p in [outer] + holes) > 0.05 * size / edge:
         return guess
     ys = sorted(q[1] for q in outer)
     best, width = guess, -1.0
@@ -418,13 +543,16 @@ def regions(prims: list[tuple], tol: float | None = None) -> tuple[list[dict], d
         c = (cx / a, cy / a) if a > 0 else f["centroid"]
         pt = _interior_point(f["poly"], [h["poly"] for h in holes[i]], c)
         rs = [math.hypot(q[0], q[1]) for q in f["poly"] + [v for h in holes[i] for v in h["poly"]]]
+        flat = min(_dist((0.0, 0.0), p) for p in [f["poly"]] + [h["poly"] for h in holes[i]])
+        r_in = flat if flat < min(rs) * (1 - 1e-4) else min(rs)      # the chord sag of a 1-degree arc sample is 4e-5
         contains_origin = _inside((0.0, 0.0), f["poly"]) and not any(_inside((0.0, 0.0), h["poly"]) for h in holes[i])
         out.append({"id": len(out) + 1, "area_mm2": a, "centroid": [c[0], c[1]], "point": [pt[0], pt[1]],
-                    "r_min": 0.0 if contains_origin else min(rs), "r_max": max(rs),
+                    "r_min": 0.0 if contains_origin else r_in, "r_max": max(rs),
                     "angle_deg": math.degrees(math.atan2(c[1], c[0])),
                     "layer": Counter(f["layers"]).most_common(1)[0][0], "holes": len(holes[i]),
                     "contains_origin": contains_origin})
-    return out, {"open_ends": open_ends, "tolerance": tol * 10, "edges": len(split)}
+    return out, {"open_ends": open_ends, "tolerance": tol * 10, "edges": len(split),
+                 "crossings": [[q[0], q[1]] for q in _crossings(split, tol * 10)]}
 
 
 # =========================================================================== role guesses
@@ -554,6 +682,11 @@ def inspect(path: str) -> dict:
     warnings = []
     if diag["open_ends"]:
         warnings.append(f"{diag['open_ends']} open end point(s): edges that do not close a loop create no region")
+    if diag["crossings"]:
+        c = diag["crossings"]
+        warnings.append(f"{len(c)}{'+' if len(c) >= 20 else ''} place(s) where edges cross without an end point, first at "
+                        f"({c[0][0]:.6g}, {c[0][1]:.6g}): the regions there are not reliable; split the edges at the "
+                        "crossing in the CAD tool")
     if skipped:
         warnings.append(f"entities not read: {skipped} (splines/ellipses/blocks: convert to polylines)")
     if not regs:
@@ -561,6 +694,10 @@ def inspect(path: str) -> dict:
     if units == "in":
         warnings.append("$INSUNITS says inches, but jmag_import_dxf reads the numbers in the model length unit (mm by "
                         "default): scale the drawing by 25.4 or confirm the unit; areas here are in drawing units^2")
+    elif units_code in _TO_MM:
+        name, f_mm = _TO_MM[units_code]
+        warnings.append(f"$INSUNITS says {name}, but jmag_import_dxf reads the numbers in the model length unit (mm by "
+                        f"default): scale the drawing by {f_mm:g} or confirm the unit; areas here are in drawing units^2")
     elif units == "unknown":
         warnings.append(f"drawing units unknown ($INSUNITS {'missing' if units_code is None else units_code}): the "
                         "numbers are read as the model length unit (mm by default); areas here are in drawing units^2")

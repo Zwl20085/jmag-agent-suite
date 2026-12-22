@@ -27,32 +27,6 @@ Section index (anchors)
 - [S-3D-11 Nonlinear iteration / tolerance study properties](#s-3d-11-nonlinear-iteration--tolerance-study-properties---verified-3d-2026-10-20)
 - [S-3D-12 Nonlinear iteration count from `jcgmntr`](#s-3d-12-nonlinear-iteration-count-from-jcgmntr---verified-3d-2026-10-20)
 
-Contents
-- S1 Helpers: need(), find model/study by name without logging errors - VERIFIED
-- S2 Safe property read - VERIFIED
-- S3 Check the message log yourself - VERIFIED
-- S4 Read a result table by internal key - VERIFIED
-- S5 Solver report messages and element count - VERIFIED
-- S6 Part at a point - VERIFIED
-- S7 Study equations - VERIFIED
-- S8 Design-table cases - VERIFIED
-- S9 Create a loss study - VERIFIED
-- S10 Efficiency-map definition - UNVERIFIED
-- S11 Point probe of B - UNVERIFIED
-- S12 Section graph along the air gap - UNVERIFIED
-- S-3D-1 Import a STEP and rename parts by inside point - VERIFIED (3D, 2026-10-19)
-- S-3D-2 3D `Current` condition with an inflow face - VERIFIED (3D, 2026-10-19)
-- S-3D-3 `SymmetryBoundary` on faces picked by position - VERIFIED (3D, 2026-10-19)
-- S-3D-4 3D mesh controls, part sizes and the energy table - VERIFIED (3D, 2026-10-19)
-- S-3D-5 Read `CoilFlux` / `CoilCurrent` / `StoredEnergy` - VERIFIED (3D, 2026-10-19)
-- S-3D-6 `RotationPeriodicBoundary` on one cut plane (anti-periodic sector) - VERIFIED (3D, 2026-10-20)
-- S-3D-7 Custom linear magnet and per-part magnetisation direction - VERIFIED (3D, 2026-10-20)
-- S-3D-8 Nodal `Torque` on the rotor parts and the `Torque` table - VERIFIED (3D, 2026-10-20)
-- S-3D-9 List the condition types and their property tables - VERIFIED (3D, 2026-10-20)
-- S-3D-10 User B-H steel and its full read-back - VERIFIED (3D, 2026-10-20)
-- S-3D-11 Nonlinear iteration / tolerance study properties - VERIFIED (3D, 2026-10-20)
-- S-3D-12 Nonlinear iteration count from `jcgmntr` - VERIFIED (3D, 2026-10-20)
-
 Rules for this file: every JMAG call is a member listed in the JMAG 23.0 script reference
 inventory or already exercised by the bridge's `worker/ops.py`. **VERIFIED** = the same calls
 run in `ops.py` against JMAG 23.0. **UNVERIFIED** = documented in the 23.0 reference but never

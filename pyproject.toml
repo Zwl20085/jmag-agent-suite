@@ -9,7 +9,9 @@ description = "All-in-one JMAG-Designer agent toolkit: MCP server, physics check
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
-dependencies = ["mcp>=1.10"]
+# 1.10 - 1.21.0 fail at import with the pydantic pip installs today; up to 1.26 the server stayed alive when its client
+# disconnected during a tool call (tests/test_stdio_shutdown.py).
+dependencies = ["mcp>=1.27"]
 keywords = ["jmag", "fea", "electric-machines", "mcp", "claude", "agents"]
 classifiers = [
   "Programming Language :: Python :: 3",

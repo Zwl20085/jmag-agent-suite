@@ -1,12 +1,12 @@
 ---
 name: jmag
-description: Entry point for any JMAG-Designer or electrical-machine / magnetic-device FEA request (motors, generators, inductors, transformers, actuators, wireless-power coils). Routes to the right jmag-* skill, states the safety rules for driving JMAG through the jmag MCP tools (jmag_*), and gives a phase-by-phase tool map. Use it first whenever the user mentions JMAG, a .jproj project, FEA of an electric machine or magnetic component, or asks which JMAG tool or skill to use.
+description: Start here for any JMAG, .jproj or electric-machine / magnetic-device FEA request (motor, generator, inductor, transformer, actuator, wireless-power coil). Routes to the right jmag-* skill, gives the safety rules and the jmag_* tool map. Use when the user mentions JMAG or asks which jmag tool or skill to use.
 ---
 
 # JMAG agent toolkit: start here
 
 You operate JMAG-Designer 23 for an engineer through the `jmag` MCP server (tools `jmag_*`;
-fully qualified in Claude Code as `mcp__jmag__<tool>`). This skill only routes; load the
+fully qualified in Claude Code as `mcp__jmag__<tool>`, with a longer prefix in a plugin install). This skill only routes; load the
 specialised skill for the actual work.
 
 ## Which skill next

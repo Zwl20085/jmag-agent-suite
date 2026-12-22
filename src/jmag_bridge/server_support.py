@@ -6,11 +6,25 @@ and through the tools in tests/test_server_tools.py.
 """
 from __future__ import annotations
 
+import difflib
 import math
+import os
 import time
 from typing import Any, Callable
 
 from . import experiments, fielddata, health, solver_monitor
+
+def same_file(a: str | None, b: str | None) -> bool:
+    """True when two paths name one file, however they are spelled (case, 8.3 name, junction, substituted drive)."""
+    if not a or not b:
+        return False
+    if os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b)):
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except OSError:                 # one of them does not exist
+        return False
+
 
 # =========================================================================== envelope
 
@@ -26,6 +40,101 @@ def wrap(result: Any = None, *, ok: bool = True, error: dict | None = None, t0: 
     out.update(extra)
     out["seconds"] = round(time.time() - t0, 3) if t0 is not None else 0.0
     return out
+
+
+def exception_error(tool: str, e: Exception) -> dict:
+    """{type, message, hint} of an exception that reached the tool boundary."""
+    text = str(e) or repr(e)
+    if "installation not found" in text:
+        hint = "set JMAG_HOME to the JMAG-Designer folder (contains designer.exe); jmag_doctor diagnoses the install"
+    elif isinstance(e, KeyError):
+        text, hint = f"missing key {e}", f"check the argument shapes in the description of {tool}"
+    elif isinstance(e, (ValueError, TypeError, ArithmeticError)):
+        hint = f"fix the argument named in the message; see the description of {tool} for types, units and ranges"
+    elif isinstance(e, OSError):
+        hint = "check that the path exists and is writable, then call again"
+    else:
+        hint = "call jmag_status; if it happens again, jmag_doctor checks the installation"
+    return {"type": type(e).__name__, "message": text, "hint": hint}
+
+
+def unknown_arguments(tool: str, params: tuple[str, ...], arguments: dict) -> dict | None:
+    """Error envelope when `arguments` holds names the tool does not have. The MCP SDK drops them silently, so
+    jmag_run(study, wait=3) solved with the default wait_seconds. Names starting with "_" (client metadata) and
+    extras on a tool without parameters (some clients send a dummy one) pass."""
+    if not params:
+        return None
+    unknown = [a for a in arguments if a not in params and not a.startswith("_")]
+    if not unknown:
+        return None
+
+    def named(a: str) -> str:
+        near = difflib.get_close_matches(a.lower(), params, n=1, cutoff=0.6) or [
+            p for p in params if a and (p.startswith(a.lower()) or a.lower().startswith(p))][:1]
+        return f"{a!r}" + (f" (did you mean {near[0]!r}?)" if near else "")
+
+    return wrap(ok=False, error={
+        "type": "UnknownArgument",
+        "message": f"{tool} has no argument {', '.join(named(a) for a in unknown)}; nothing was run",
+        "hint": f"arguments of {tool}: {', '.join(params)}. Correct the name and call again"})
+
+
+# =========================================================================== non-finite numbers
+
+def json_safe(v: Any) -> Any:
+    """Copy with NaN / Inf replaced by None (they are not valid JSON)."""
+    if isinstance(v, float):
+        return v if math.isfinite(v) else None
+    if isinstance(v, dict):
+        return {k: json_safe(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [json_safe(x) for x in v]
+    return v
+
+
+def find_non_finite(v: Any, path: str = "") -> str | None:
+    """Path of the first NaN / Inf in nested arguments, e.g. 'values.ModelThickness' or 'bh[2][0]'."""
+    if isinstance(v, float) and not math.isfinite(v):
+        return path or "value"
+    items = (((f"{path}.{k}" if path else str(k)), x) for k, x in v.items()) if isinstance(v, dict) else (
+        ((f"{path}[{k}]", x) for k, x in enumerate(v)) if isinstance(v, (list, tuple)) else ())
+    for p, x in items:
+        hit = find_non_finite(x, p)
+        if hit:
+            return hit
+    return None
+
+
+_NON_FINITE = {"nan": math.nan, "inf": math.inf, "-inf": -math.inf}
+
+
+def numeric_columns(result: Any) -> Any:
+    """A get_result result with the worker's 'nan' / 'inf' / '-inf' strings turned back into floats."""
+    if not isinstance(result, dict) or not isinstance(result.get("columns"), dict):
+        return result
+
+    def num(ys: Any) -> Any:
+        return [_NON_FINITE.get(y, y) if isinstance(y, str) else y for y in ys] if isinstance(ys, (list, tuple)) else ys
+
+    return {**result, "columns": {c: num(ys) for c, ys in result["columns"].items()},
+            **({"x": num(result["x"])} if "x" in result else {})}
+
+
+def column_stats(ys: list) -> dict:
+    """health.waveform_stats rounded; a column with NaN / Inf gives {n, non_finite} only (no statistic is valid)."""
+    bad = sum(1 for y in ys if not health.finite([y]))
+    return {"n": len(ys), "non_finite": bad} if bad else _round(health.waveform_stats(ys))
+
+
+def shorten(v: Any, limit: int = 400) -> Any:
+    """Long strings and lists cut for display (journal rows can hold whole scripts or B-H tables)."""
+    if isinstance(v, str):
+        return v if len(v) <= limit else f"{v[:limit]}... ({len(v)} characters)"
+    if isinstance(v, dict):
+        return {k: shorten(x, limit) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [shorten(x, limit) for x in v[:20]] + ([f"... ({len(v)} entries)"] if len(v) > 20 else [])
+    return v
 
 
 # =========================================================================== verification record
@@ -83,7 +192,8 @@ class VerifyRecord:
         if not study or case is not None:
             return [POST_CHECK, PHYSICS_CHECK]
         row = self._row(study, model)
-        return ([] if row["post"] else [POST_CHECK]) + ([] if row["physics"] else [PHYSICS_CHECK])
+        return ([] if row["post"] else [POST_CHECK]) + ([] if any(not p.get("unverified") for p in row["physics"])
+                                                              else [PHYSICS_CHECK])
 
 
 # =========================================================================== verdicts
@@ -128,7 +238,9 @@ def invariant_verdict(check: str, res: dict) -> dict:
     """Split a health.* invariant result: its "ok" (physics held) becomes passed / verdict / hint."""
     body = {k: v for k, v in res.items() if k != "ok"}
     passed = bool(res.get("ok"))
-    body.update({"check": check, "passed": passed, "verdict": "PASS" if passed else "FAIL"})
+    # unverified: the data could not decide the invariant (no current, less than one period): neither held nor failed
+    body.update({"check": check, "passed": passed,
+                 "verdict": "PASS" if passed else ("UNVERIFIED" if res.get("unverified") else "FAIL")})
     if not passed:
         body["hint"] = res.get("reason") or INVARIANT_HINTS.get(check, "read the numbers above")
     return body
@@ -162,7 +274,7 @@ def physics_defaults(facts: dict, check: str, coil: str | None, probe: str | Non
         if vals["resistance"] is None and vals["coil"]:
             comp = next((k for k in coils if k["name"] == vals["coil"]), None)
             r = health._prop(comp, "Resistance") if comp else None
-            if r is not None:
+            if isinstance(r, (int, float)) and not isinstance(r, bool):    # an equation name cannot be used here
                 vals["resistance"] = float(r)
                 used["resistance"] = f"Resistance of circuit component {vals['coil']!r}"
     if check == "power_balance":
@@ -180,6 +292,15 @@ def physics_defaults(facts: dict, check: str, coil: str | None, probe: str | Non
 
 
 # =========================================================================== solver status without a job
+
+def fresh_progress(folder: str, elapsed_s: float) -> dict:
+    """solver_monitor.progress of a running solve; a jmonitor last written before the solve started belongs to an
+    earlier run of the same calc folder, so its steps do not count."""
+    pr = solver_monitor.progress(folder)
+    if (pr.get("last_write_age_s") or 0.0) > elapsed_s + 2.0:
+        return {"steps_done": 0, "monitor_found": False}
+    return pr
+
 
 def solver_status(job_folder: str | None = None,
                   list_procs: Callable[..., list] | None = None,
@@ -209,6 +330,9 @@ def solver_status(job_folder: str | None = None,
            "calc_folders": folders, "newest_monitor_age_s": newest[0] if newest else None,
            "newest_monitor_folder": newest[1] if newest else None,
            "stalled": bool(procs) and newest is not None and newest[0] > stall_s}
+    failed = solver_monitor.query_error(procs)
+    if failed:      # an empty solver_processes then means "unknown", not "none"
+        out["solver_query_error"] = failed
     return out
 
 

@@ -57,8 +57,9 @@ numbers (loss data units, reference window, stack length).
   `LaminationThickness`, `Cyclicity` ...) and `study_properties` for the loss study. The response
   lists all property names and the parts' library loss settings (`Loss_Type`,
   `Loss_ConstantKh/Ke/Alpha/Beta`) so you can see whether loss data exists.
-- `action='results'`: every table whose name contains "Loss" with totals [W] per part; rows are
-  frequency components (x in Hz), totals sum over rows; `include_spectrum=true` adds the rows.
+- `action='results'`: every table whose name contains "Loss" with `total` and `per_part` [W]. Both
+  are row 0 of the table (labelled 0 Hz), which already is the total; rows 1.. are frequency
+  components (x in Hz) - never add row 0 to them. `include_spectrum=true` adds the rows.
 - Settings to decide (and report): which steps/period are used (the last full electrical
   period of a steady run), which parts, frequency resolution (harmonics up to the step limit),
   hysteresis method, and whether the result is scaled to the full model and stack length.
@@ -109,8 +110,10 @@ numbers (loss data units, reference window, stack length).
 
 ## 7. Reading loss tables and sanity checks
 
-- `jmag_list_results` shows the loss tables and their columns (parts); `jmag_get_result` gives
-  the time series; use the mean over the last full period (`last_period.mean`).
+- Loss-study tables: read them with `jmag_loss_study(action='results', study=<loss study>)`. Their
+  x axis is frequency, not time, so there is no period to average. `Joule Loss` in a transient study
+  is a time series: there use the mean over the last full period (`jmag_get_result` with
+  `electrical_frequency_hz`, `last_period.mean`).
 - Units: W for the modelled stack in 2D (check that `ModelThickness` is the real stack; a
   1 mm default gives losses 50-200 x too small).
 - Sanity: W/kg per part vs datasheet at the part's peak B and f_e; total losses vs

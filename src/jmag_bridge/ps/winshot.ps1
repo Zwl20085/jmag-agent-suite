@@ -1,6 +1,7 @@
 # Captures every visible top-level window of JMAG processes (main windows and dialogs) to PNG,
 # even when they are off-screen or behind other windows (PrintWindow).
 param([Parameter(Mandatory=$true)][string]$OutDir, [string]$ProcNames = "designer|modeller")
+try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch {}   # the caller reads UTF-8
 Add-Type -AssemblyName System.Drawing
 Add-Type @"
 using System; using System.Text; using System.Runtime.InteropServices; using System.Collections.Generic;

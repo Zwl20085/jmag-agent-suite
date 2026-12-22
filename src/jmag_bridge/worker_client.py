@@ -43,6 +43,8 @@ class Worker:
         return self.proc is not None and self.proc.poll() is None
 
     def start(self, timeout: float = 60) -> dict:
+        if self._abandoned:
+            raise WorkerError(f"worker '{self.name}' was released: the bridge is shutting down")
         if self.alive():
             return {"already_running": True, "pid": self.proc.pid}
         if not self.install.python.is_file():
@@ -51,19 +53,34 @@ class Worker:
         for k in ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "VIRTUAL_ENV"):
             env.pop(k, None)
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        self._close_stdin()  # of a previous process: its reader thread closes stdout
+        # The queue belongs to this process: the reader of a killed predecessor may still post its end-of-pipe marker.
+        self._lines = queue.Queue()
         self.proc = subprocess.Popen(
             [str(self.install.python), "-I", "-u", str(WORKER_SCRIPT), str(self.install.home), str(self.log_path)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             cwd=str(state_dir()), env=env, creationflags=flags,
         )
-        self._lines = queue.Queue()
-        threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
-        hello = self._await(0, timeout)
+        threading.Thread(target=self._reader, args=(self.proc, self._lines), daemon=True).start()
+        try:
+            hello = self._await(0, timeout)
+        except (TimeoutError, WorkerError):
+            if not self._abandoned:
+                self.kill()  # a worker that never said hello is of no use and would stay behind
+            raise
         if not hello.get("ok"):
+            self.kill()
             raise WorkerError(f"worker failed to start: {hello.get('error')}")
         return hello["result"]
 
-    def _reader(self, proc: subprocess.Popen) -> None:
+    def _reader(self, proc: subprocess.Popen, lines: queue.Queue) -> None:
+        try:
+            self._read_lines(proc, lines)
+        finally:
+            lines.put(None)
+            proc.stdout.close()  # type: ignore[union-attr]
+
+    def _read_lines(self, proc: subprocess.Popen, lines: queue.Queue) -> None:
         for raw in proc.stdout:  # type: ignore[union-attr]
             line = raw.decode("utf-8", "replace").rstrip("\r\n")
             idx = line.find(MAGIC)
@@ -73,10 +90,10 @@ class Worker:
                     del self.stray_output[:-50]
                 continue
             try:
-                self._lines.put(json.loads(line[idx + len(MAGIC):]))
+                lines.put(json.loads(line[idx + len(MAGIC):]))
             except ValueError:
                 self.stray_output.append(line)
-        self._lines.put(None)
+                del self.stray_output[:-50]
 
     def stop(self) -> None:
         if self._abandoned or not self.alive():
@@ -88,11 +105,25 @@ class Worker:
         try:
             self.proc.wait(5)  # type: ignore[union-attr]
         except subprocess.TimeoutExpired:
-            self.proc.kill()  # type: ignore[union-attr]
+            self.kill()
+        self._close_stdin()
 
     def kill(self) -> None:
+        """End the worker process and wait until it is gone, so that a call right after it starts a new one."""
         if self.alive():
             self.proc.kill()  # type: ignore[union-attr]
+            try:
+                self.proc.wait(5)  # type: ignore[union-attr]
+            except subprocess.TimeoutExpired:
+                pass
+        self._close_stdin()
+
+    def _close_stdin(self) -> None:
+        if self.proc is not None and self.proc.stdin is not None:
+            try:
+                self.proc.stdin.close()
+            except (OSError, ValueError):
+                pass
 
     def abandon(self) -> None:
         """Let go of this worker without killing it (server shutdown: the MCP client closed stdio).
@@ -104,12 +135,7 @@ class Worker:
         """
         self._abandoned = True
         self._lines.put(None)  # wake _await now rather than at its next 1 s poll
-        proc = self.proc
-        if proc is not None and proc.stdin is not None:
-            try:
-                proc.stdin.close()
-            except (OSError, ValueError):
-                pass
+        self._close_stdin()
 
     # ------------------------------------------------------------------ calls
     def _await(self, rid: int, timeout: float) -> dict:

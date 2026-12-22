@@ -22,7 +22,9 @@ Sources: `src/jmag_bridge/ps/dialogs.ps1`, `winui.py`, `jmag_cancel_run`, `docs/
 
 ## 2. Rules for pressing buttons
 
-- Always pass `title_filter`: `jmag_dialogs(click='Cancel', title_filter='<part of the title>')`.
+- Always pass `title_filter`: `jmag_dialogs(click='Cancel', title_filter='<part of the title>')`. The tool looks at the
+  connected instance and its Geometry Editor; `pid=<pid>` picks another one, `pid=0` every JMAG on the machine (a new
+  JMAG that is still waiting for its licence dialog).
 - Never Cancel/Abort `Run Analysis`; a modal that appeared during a run is listed in `jmag_run_status`
   under `dialogs`, separately from the progress window.
 - After pressing, call `jmag_dialogs` again and `jmag_connect` if the earlier call had timed out
@@ -49,7 +51,8 @@ The engineer started the solve by hand, or the bridge restarted and lost the job
 
 - `jmag_cancel_run` works without a bridge-owned job when the connected JMAG shows a `Run Analysis` window
   (verified on 23.0, 2026-11-09: Abort, 'Yes, and open results', the solver ended within 10 s, Designer stayed
-  alive). It acts on the connected instance only; read `steps` in its answer. The study keeps the steps solved so
+  alive). It acts on the connected instance only; read `steps`, `solver_stopped_verified` and `designer_alive` in its answer
+  (when the session that started the solve was killed with its processes, Designer crashed on the stop: 23.0, 2026-12-21). The study keeps the steps solved so
   far: they are incomplete (RUN_INTERRUPTED).
 - If it reports nothing to cancel: `jmag_dialogs` shows whether `Run Analysis` is present. If it is,
   ask the user to press Abort themselves and answer `Stop calculation`.

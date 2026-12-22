@@ -34,6 +34,16 @@ Created/obtained from the study:
 - `EfficiencyMapDefinition * Study::CreateEfficiencyMapDefinition(String & name)`
 - `EfficiencyMapDefinition * Study::GetEfficiencyMapDefinition(Variant & val)`
 
+Tool route: `jmag_efficiency_map(action='create', study=..., name=..., settings={...},
+magnet_temperatures={'initial', 'end', 'divisions'})`, then `action='results'` with `out_dir`,
+`result_types`, `points=[[rpm, Nm], ...]` or `image`. `settings` keys: `table`, `max_voltage`,
+`max_current`, `max_field_current`, `voltage_limit_type`, `motor_control_type`, `control`,
+`motor_mode`, `torque_type`, `speed_divisions`, `torque_divisions`, `mechanical_loss_factor`,
+`correction_type`, `add_pwm_iron_loss`, `dc_bus_voltage`, `carrier_frequency`, `add_magnet_loss`,
+`add_ac_loss`, `extrapolation`, `cluster_points`, `loss_correction`, `coil_temperature_correction`,
+`magnet_temperature_correction`, `magnet_correction_base_temperature`. An unknown key is refused
+with the closest names. The raw members behind them:
+
 Loss options:
 - `bool AddACLoss()` - whether approximate AC copper loss is added.
 - `bool AddPWMIronLoss()` - whether approximate PWM iron loss is added.

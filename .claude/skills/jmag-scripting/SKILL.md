@@ -1,6 +1,6 @@
 ---
 name: jmag-scripting
-description: Safe use of the JMAG-Designer Python API through jmag_exec_python when no jmag_* tool covers a feature - the Python 3.8 worker environment, `app` in scope, the need/IsValid/ClearError idioms, avoiding calls that log errors, looking up the API and manual with jmag_api_lookup / jmag_docs_search / jmag_docs_page, a library of small snippets tagged VERIFIED or UNVERIFIED, and how to promote a useful snippet to a proper MCP tool. Use when a task needs JMAG API calls beyond the existing tools (PWM circuits, winding definitions, probes, section graphs, design tables, loss studies, exports) or when the user asks how to script JMAG.
+description: Write JMAG Python API code for jmag_exec_python when no jmag_* tool covers the task (3D coil and boundary conditions, probes, section graphs, PWM / inverter circuits). Use when the user asks how to script or automate JMAG, wants an API or manual lookup, or mentions exec_python. Has snippets tagged verified or unverified and the API lookup tools.
 ---
 
 # Scripting JMAG through `jmag_exec_python`
@@ -14,7 +14,8 @@ and with none of the guard rails the dedicated tools have. Prefer a tool wheneve
 
 - Globals: `app` (JMAG `Application`), `designer` (the module), `ctx` (bridge context),
   `OpError` (raise it to fail with a message), `result` (assign to return JSON-able data).
-  `print()` output is captured (last 20 kB).
+  `print()` output is captured (last 20 kB). The tool answers with `result.result` (what you
+  assigned) and `result.stdout`.
 - Python 3.8 syntax only: no `match`, no `X | Y` types, no 3.9+ APIs. The DLL is only safe on
   3.8 - never import the JMAG API in another interpreter.
 - Return plain types (numbers, strings, lists, dicts). JMAG objects are not serialisable.
@@ -53,7 +54,7 @@ flags): list them (`GetStudyTypeNames`, `GetConditionTypes`, `GetComponentNames`
 
 ## Snippet library
 
-`references/snippets.md`: 12 small patterns. **VERIFIED** = the same calls run in the bridge's
+`references/snippets.md`: general patterns S1-S12 and 3D Static patterns S-3D-1 to S-3D-12. **VERIFIED** = the same calls run in the bridge's
 `ops.py` against JMAG 23.0. **UNVERIFIED** = the members exist in the 23.0 script reference but
 have not been exercised; run them on a copy, read back, and report what happened.
 

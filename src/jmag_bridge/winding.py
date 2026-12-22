@@ -62,8 +62,9 @@ def symmetry(slots: int, poles: int) -> dict:
     return {"periodicity_t": t, "sector_fraction": f"1/{n}", "sector_deg": 360.0 / n, "slots_in_sector": slots // n,
             "poles_in_sector": poles / n, "boundary": "anti-periodic" if anti else ("periodic" if n > 1 else "none (full model)"),
             "note": "JMAG: RotationPeriodicBoundary on the sector edges (anti-periodic when the boundary says so) "
-                    "and scale torque/flux results by the sector count (unverified property names: check "
-                    "jmag_get_properties(kind='condition'))."}
+                    "and FullModelConversion = 1 (the default): JMAG then reports torque, coil flux and energy already as "
+                    "full-model values (measured on 23.0 for a 3D Static 1/2 sector) - do not multiply by the "
+                    "sector count again; in other study types confirm it once against a full model."}
 
 
 def _belt(k: int, slots: int, pp: int, m: int) -> tuple[int, int]:
@@ -84,9 +85,12 @@ def _pair_single_layer(sides: list[dict], slots: int, y: int) -> list[dict]:
         if len(plus) != len(minus):
             raise ValueError(f"single-layer pairing failed for phase {ph}; use layers=2")
         for a in plus:
-            b = min(minus, key=lambda s: (abs(((s - a) % slots) - y), (s - a) % slots))
+            def span(s: int, a: int = a) -> int:          # the return side may lie on either side of the go side
+                d = (s - a) % slots
+                return min(d, slots - d, key=lambda c: (abs(c - y), c))
+            b = min(minus, key=lambda s: (abs(span(s) - y), (s - a) % slots))
             minus.remove(b)
-            coils.append({"phase": ph, "go_slot": a + 1, "return_slot": b + 1, "pitch": (b - a) % slots})
+            coils.append({"phase": ph, "go_slot": a + 1, "return_slot": b + 1, "pitch": span(b)})
     return coils
 
 
@@ -94,7 +98,9 @@ def layout(slots: int, poles: int, phases: int = 3, layers: int = 2, coil_pitch:
     """Coil sides [{slot (1-based), layer, phase, sign, direction}] and coils [{phase, go_slot, return_slot, pitch}]."""
     info = check_feasibility(slots, poles, phases, layers)
     pp = info["pole_pairs"]
-    y = coil_pitch if coil_pitch is not None else max(1, round(slots / poles))
+    # nearest whole pitch; a tie (q = 1/2: 12s/8p, 9s/6p: 1.5 slots) goes to the shorter coil, which has the same kw1
+    # and is the usual tooth coil (round() would give 2 there)
+    y = coil_pitch if coil_pitch is not None else max(1, math.ceil(slots / poles - 0.5))
     if not isinstance(y, int) or y < 1 or y >= slots:
         raise ValueError(f"coil_pitch must be an integer number of slots in 1..{slots - 1}, got {coil_pitch!r}")
     names = phase_names(phases)
@@ -204,6 +210,11 @@ def plan(slots: int, poles: int, phases: int = 3, layers: int = 2, coil_pitch: i
     if reps % parallel_paths:
         warnings.append(f"{parallel_paths} parallel paths do not divide the {reps} identical winding sections: "
                         "paths will not see equal EMF (circulating currents)")
+    if layers == 1:
+        pitches = sorted({c["pitch"] for c in lay["coils"]})
+        if pitches != [lay["coil_pitch"]]:
+            warnings.append(f"single layer: the slot phases fix the coils, whose pitches are {pitches} slots, not "
+                            f"coil_pitch={lay['coil_pitch']} (kw1 is that of the slot map)")
     if lay["coil_pitch"] * 2 * lay["pole_pairs"] > 1.5 * slots and layers == 2:
         warnings.append("coil pitch is much longer than a pole pitch; check coil_pitch")
     out = {k: lay[k] for k in ("slots", "poles", "pole_pairs", "phases", "layers", "q", "coil_pitch",
