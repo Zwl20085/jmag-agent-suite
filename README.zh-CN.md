@@ -46,9 +46,19 @@
 
 > *运行因单元体积为负而中止，转矩是 -0.3 Nm。问题出在哪里？*
 
+> *按这个磁钢牌号数据手册上的 B-H 曲线，把它定义为非线性磁钢，以平行充磁赋给转子磁钢，
+> 打开退磁输出，并告诉我 JMAG 接受了什么。*
+
 每个工具都返回 `{"ok", "result", "error": {"message", "hint"}, "jmag_messages", "seconds"}`。
 `ok` 只表示工具运行成功；物理检查是否通过看 `result.passed` / `result.verdict`，尚未检查的结果带有 `result.unverified`。
 其中 hint 就是下一步该做的操作。
+
+每项能力一张图：
+
+| 电机：建模与求解 | 静态场与电感 | 电路 |
+|---|---|---|
+| <img src="docs/images/spm_flux_density.png" width="220" alt="Flux density of a 12-slot 4-pole SPM motor"> | <img src="docs/images/ccore_flux_density.png" width="220" alt="C-core flux density"> | <img src="docs/images/circuit_current_source.png" width="220" alt="Circuit built by jmag_circuit_quick"> |
+| <sub>12s/4p SPM，1500 rpm，由智能体建模并求解。转矩 1.774 Nm，由磁链算得 1.777 Nm。</sub> | <sub>自检用 C 形铁心在峰值电流下（铁心柱约 0.73 T，与 L·I/(N·A) 的预测一致）。</sub> | <sub>由 <code>jmag_circuit_quick</code> 生成的电路，接线已通过 KVL 检查证明。</sub> |
 
 ## 在 JMAG 之外看场
 
@@ -215,6 +225,30 @@ claude mcp add jmag --scope user -- "$PWD\.venv\Scripts\python.exe" -m jmag_brid
 数值在进入 JMAG 之前先校验，写入之后再回读。
 目前，热工况点就是通过与温度相关的磁钢参数进入静磁场或瞬态研究的。桥接层没有热求解流程。
 
+### 磁钢：线性、非线性 B-H、退磁
+
+先用 `jmag_create_material(kind="magnet", ...)` 创建磁钢材料，再用
+`jmag_set_material(..., orientation={"pattern": "Parallel", "direction": [x, y, 0]})` 赋给部件并指定充磁方向。
+退磁设置是普通的部件属性和研究属性。只有该工具未覆盖的磁钢模型才需要 `jmag_exec_python`。
+
+| 模型 | 做法 | 对应的 JMAG 属性 | 适用场合 |
+|---|---|---|---|
+| 线性（Br、回复磁导率 µr） | `br=`、`mu_r=`，可选 `temperature=` + `br_temp_coeff=` | `MagneticPropertyType` 1、`MagnetPermeabilityType` 6、`ResidualMagneticFluxDensity`、`MagnetPermeability` | 工作在拐点以上的烧结 SmCo / NdFeB |
+| **非线性、可逆 B-H 表** | `bh=[[H_A_per_m, B_T], ...]`，H 从约 -HcB 到不小于 0，H 和 B 均严格递增 | `MagneticPropertyType` 1、`MagnetPermeabilityType` 1、`BhTable` | 任何工作点由其曲线决定的磁钢 |
+| 每个温度一条曲线 | 每个工况温度建一种材料（如 `MAG_<grade>_<T>C`），各用该温度下的表 | 同上 | 多个温度：该工具不写入 JMAG 的 `TemperatureBhTable`，这条途径也未经测试 |
+| 退磁设置 | `jmag_set_properties(study=..., kind="material", name=<part>, values={"ReversibleDemag": 0})`（0 = 不可逆，1 = 可逆）；`jmag_set_properties(study=..., values={"DemagnetizationRatio": 1, "DemagnetizationRatioDiffUnDemag": 1})` | 名称相同 | 峰值或故障工况 |
+
+属性名和枚举值取自本机安装的 JMAG 23 脚本参考（`jmag_docs_search`、`jmag_docs_page`）。
+`MagnetPermeabilityType`：0 Linear、1 NonLinearReversible、2 NonLinearReversibleWithTemperature、
+3 NonLinearNonReversible、6 MagnetLinearBr、8 NonLinearDemagnetizationPointArray。
+`jmag_get_properties(study=..., kind="material", name=<part>, with_help=True)` 会列出当前安装中该部件的设置。
+
+尚未验证的部分：
+
+- 使用非线性磁钢表的求解，以及 `ReversibleDemag` 0 对可逆模型（`MagnetPermeabilityType` 1）是否起作用；
+- 不可逆点列模型（`MagnetPermeabilityType` 8）：脚本参考给出了表名（`DemagBhTable`、`DemagIrreversibleBhTable`），但没有说明各列的含义；
+- 退磁率的读取。它是场结果，可尝试 `jmag_contour_image(result_type="DemagnetizationRatio")`。目前没有工具能把它归纳为每块磁钢一个数值。
+
 ## 按任务分类的工具
 
 <details>
@@ -329,6 +363,7 @@ MCP client --stdio--> server.py (Python >= 3.10)       tools, run jobs, orchestr
 - docstring 中标为未验证的工具（效率图、优化表、JMAG 绕组定义）会回读设置的每个值，但尚未在能运行它们的许可证上运行过。非线性磁钢表会回读，但其求解尚未验证。
 - 桥接层没有热分析流程；NVH 力导出是 JMAG 提供的脚本。损耗技能记录了这两者的导出途径。
 - 在线测试中有两个 JMAG API 调用使 Designer 23.0 崩溃（JMAG 绕组定义、场值导出）。除非 `force=true`，桥接层会拒绝执行；`jmag_field_data` 改为直接读取结果文件。
+- 磁钢：线性磁钢和表格化的可逆 B-H 磁钢可以创建并回读。`jmag_create_material` 不支持不可逆点列模型，退磁输出也尚未在已求解的模型上检查过。
 - JMAG 是商业软件。本项目不包含其任何代码或文档。与 JSOL Corporation 无隶属关系。JMAG 是 JSOL Corporation 的商标。
 
 ## 支持本项目

@@ -46,10 +46,20 @@ English | [简体中文](README.zh-CN.md)
 
 > *The run aborted with a negative element volume and the torque is -0.3 Nm. What is wrong?*
 
+> *Define this magnet grade as a nonlinear magnet from its datasheet B-H curve, assign it to the rotor magnets with
+> parallel magnetisation, switch on the demagnetisation output, and show me what JMAG accepted.*
+
 Every tool answers with `{"ok", "result", "error": {"message", "hint"}, "jmag_messages", "seconds"}`.
 `ok` says the tool ran; physics checks say whether the physics held in `result.passed` / `result.verdict`,
 and results not yet checked carry `result.unverified`.
 The hint is the next action to take.
+
+One figure per capability:
+
+| Machines: build and solve | Static fields and inductors | Circuits |
+|---|---|---|
+| <img src="docs/images/spm_flux_density.png" width="220" alt="Flux density of a 12-slot 4-pole SPM motor"> | <img src="docs/images/ccore_flux_density.png" width="220" alt="C-core flux density"> | <img src="docs/images/circuit_current_source.png" width="220" alt="Circuit built by jmag_circuit_quick"> |
+| <sub>12s/4p SPM at 1500 rpm, built and solved by the agent. Torque 1.774 Nm vs 1.777 Nm from flux linkage.</sub> | <sub>Self-test C-core at peak current (leg about 0.73 T, as L·I/(N·A) predicts).</sub> | <sub>Circuit from <code>jmag_circuit_quick</code>, wiring proven by the KVL check.</sub> |
 
 ## See the field, outside JMAG
 
@@ -219,6 +229,33 @@ coefficient, or a nonlinear demagnetisation curve). Values are validated before 
 Temperature-dependent magnet properties are how a thermal operating point enters a magnetostatic or transient study
 today. The bridge has no thermal solver workflow.
 
+### Magnets: linear, nonlinear B-H, demagnetisation
+
+Create the magnet with `jmag_create_material(kind="magnet", ...)`, then assign it with
+`jmag_set_material(..., orientation={"pattern": "Parallel", "direction": [x, y, 0]})`. The demagnetisation settings are
+ordinary part and study properties. `jmag_exec_python` is only needed for the magnet models the tool does not cover.
+
+| Model | How | JMAG properties behind it | When |
+|---|---|---|---|
+| Linear (Br, recoil µr) | `br=`, `mu_r=`, optional `temperature=` + `br_temp_coeff=` | `MagneticPropertyType` 1, `MagnetPermeabilityType` 6, `ResidualMagneticFluxDensity`, `MagnetPermeability` | sintered SmCo / NdFeB above the knee |
+| **Nonlinear, reversible B-H table** | `bh=[[H_A_per_m, B_T], ...]`, H from about -HcB to at least 0, H and B strictly increasing | `MagneticPropertyType` 1, `MagnetPermeabilityType` 1, `BhTable` | any magnet whose operating point comes from its curve |
+| One curve per temperature | one material per case temperature (e.g. `MAG_<grade>_<T>C`), each with the table of that temperature | as above | several temperatures: the tool does not write JMAG's `TemperatureBhTable`, and that route is untested |
+| Demagnetisation settings | `jmag_set_properties(study=..., kind="material", name=<part>, values={"ReversibleDemag": 0})` (0 = irreversible, 1 = reversible); `jmag_set_properties(study=..., values={"DemagnetizationRatio": 1, "DemagnetizationRatioDiffUnDemag": 1})` | the same names | the peak or fault case |
+
+The names and enum values are those of the installed JMAG 23 script reference (`jmag_docs_search`, `jmag_docs_page`).
+`MagnetPermeabilityType`: 0 Linear, 1 NonLinearReversible, 2 NonLinearReversibleWithTemperature,
+3 NonLinearNonReversible, 6 MagnetLinearBr, 8 NonLinearDemagnetizationPointArray.
+`jmag_get_properties(study=..., kind="material", name=<part>, with_help=True)` lists the part's settings on the live install.
+
+Not verified yet:
+
+- solving with a nonlinear magnet table, and whether `ReversibleDemag` 0 has any effect on the reversible model
+  (`MagnetPermeabilityType` 1);
+- the irreversible point-array model (`MagnetPermeabilityType` 8): the script reference names its tables
+  (`DemagBhTable`, `DemagIrreversibleBhTable`) but not their columns;
+- reading the demagnetisation ratio. It is a field result: try `jmag_contour_image(result_type="DemagnetizationRatio")`.
+  No tool reduces it to one number per magnet.
+
 ## Tools by task
 
 <details>
@@ -339,6 +376,8 @@ fields drawn outside the GUI, and skills that encode how an engineer judges a re
 - No thermal workflow in the bridge; NVH force export is a JMAG-provided script. The losses skill documents both routes.
 - Two JMAG API calls crashed Designer 23.0 in live tests (JMAG winding definitions, field value exports). The bridge
   refuses them unless `force=true`; `jmag_field_data` reads the result file instead.
+- Magnets: linear and tabulated reversible B-H magnets are built and read back. The irreversible point-array model is not
+  covered by `jmag_create_material`, and the demagnetisation outputs have not been checked on a solved model.
 - JMAG is commercial software. This project contains none of its code or documentation. Not affiliated with JSOL
   Corporation. JMAG is a trademark of JSOL Corporation.
 
