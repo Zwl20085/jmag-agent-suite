@@ -191,4 +191,6 @@ live JMAG, not guessed.
   `MagnetPermeability`, or 1 (NonLinearReversible) with `SetTable("BhTable", [[H, B], ...])` (negative H
   accepted, read back row-for-row); `IsMagnet()` True afterwards. `GetPropertyNames()` of that object does
   not list these names (it lists the study-material names), so it cannot validate them. The 23.0
-  Material-Editor page has no scalar `RecoilPermeability`, only `RecoilPermeabilityTable`.
+  Material-Editor help page lists `RecoilPermeabilityTable` and a scalar `RecoilPermeability` (Double, just before
+  `DemagBhTable`). UNVERIFIED: which `MagnetPermeabilityType` uses the scalar; the page does not tie it to type 1
+  and it was never set.

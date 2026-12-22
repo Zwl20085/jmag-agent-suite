@@ -59,6 +59,9 @@ JMAG-Designer 23.0 (self-test, `examples/spm_motor`, `tests/live`, 2026-12-21; n
 - `jmag_dialogs(pid=...)`, `jmag_save_project(overwrite=...)`; unit warnings for B-H tables; checks a run could not make
   are listed (`checks_missing`, "NOT JUDGED" in reports).
 - Skills: shorter descriptions, the new codes and verdicts, blocking times, stop-and-check steps.
+- Docs: known limits (process-tree kill, cancelled studies, leftover solver, CSV decimal comma, 4-decimal DXF) in the
+  README and the skills, what is not proven on a live JMAG in the README coverage notes, open follow-ups in
+  `CONTRIBUTING.md`. Corrected: the 23.0 help does list a scalar `RecoilPermeability`.
 
 ### Known
 

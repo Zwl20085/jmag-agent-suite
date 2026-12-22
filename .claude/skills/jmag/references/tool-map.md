@@ -16,7 +16,7 @@ The tool's own description is authoritative for parameters; this file is for fin
 - `jmag_status` - installation, worker and connection state, running JMAG instances, open dialogs; `solver_processes`, `newest_monitor_age_s`, `stalled` for a running solve; `worker.busy` = a long call still runs. Call first.
 - `jmag_connect(pid?, launch_new?, visible?)` - attach to a JMAG (by pid / last used) or start a detached new one.
 - `jmag_capabilities(model?)` - JMAG version, study types offered (magnetic, thermal, structural ...), API members present for cases/loss/maps/optimisation/winding/export, solver executables. No licence query exists: a listed type can still fail at Run.
-- `jmag_dialogs(click?, title_filter?, pid?)` - list the dialogs of the connected JMAG (`pid=0`: of every JMAG); `click="Cancel"` presses a button.
+- `jmag_dialogs(click?, title_filter?, pid?)` - list the dialogs of the connected JMAG (`pid=0`: of every JMAG); `click="Cancel"` presses a button. No dialogs = an empty list, which reaches the client without any text content: not a failure.
 - `jmag_screenshot(out_dir?)` - images of every JMAG window, including hidden dialogs.
 - `jmag_cleanup` - kill orphaned `modeller.exe` helpers of dead Designers; report solver processes and `kept_modeller_pids` (editors started by hand).
 - `jmag_quit(save?)` - close the connected Designer (`save=true` can block up to 600 s).
@@ -133,7 +133,8 @@ The tool's own description is authoritative for parameters; this file is for fin
 
 ## Blocking times
 A call that blocks longer than your client's tool timeout fails on the client while JMAG keeps working: check
-`jmag_status` and `jmag_dialogs` before retrying.
+`jmag_status` and `jmag_dialogs` before retrying. `jmag_import_cad` and `jmag_mesh` have no background mode:
+`jmag_status` shows `worker.busy` until they are done.
 
 | Tool | Blocks up to |
 |---|---|

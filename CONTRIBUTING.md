@@ -36,6 +36,17 @@ manual or by analogy must be marked **unverified**.
 The repo is public: no `.jproj`/`.jfiles`, solver output, JMAG manuals or files from the JMAG
 install, and no personal paths in examples or tests.
 
+## Open follow-ups
+
+Known gaps from the audit of 2026-12-21, not started. What was measured is in [docs/jmag-facts.md](docs/jmag-facts.md).
+
+- Start the runner outside the client's job object, so that killing the server's process tree cannot crash Designer.
+- Keep the partial-results mark per study; today it belongs to the last bridge run (`server._was_cancelled`).
+- Give the UI queries during a cancel a 10-15 s timeout (60 s by default today), so that `jmag_cancel_run` blocks less.
+- Refuse a run while an old solver still writes into the same calc folder.
+- Background mode and MCP progress notifications for the long tools (`jmag_import_cad`, `jmag_mesh`).
+- Split `worker/ops.py` and `server.py` (over 3000 lines each).
+
 ## PR checklist
 
 - [ ] `pytest` passes; new logic has tests

@@ -91,6 +91,8 @@ suggests in its slot map, so its `labels_coils` output plugs straight into `jmag
    ends and unread entities (SPLINE, blocks) in `warnings`, and `labels_draft`. Read it before importing anything.
    It does not see edges that cross without an end point at the crossing: JMAG may split those, so compare the
    region count with `jmag_import_dxf`.
+   A DXF written with 4 decimals can lose regions where an arc runs tangentially into a line: ask for an export with
+   6 or more decimals.
 2. Review the draft labels with the user: confidence < 0.7 is a guess; magnet polarities alternate by default
    (confidence 0.3). Fix names and write them as a labels JSON (`references/labels-schema.md`). Draft names
    `Region<k>` mean "no role guessed".

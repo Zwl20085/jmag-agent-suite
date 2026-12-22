@@ -89,7 +89,8 @@ verified yet); `quantities=['key:<id>:element:0']` reads any jplot key (KeyList.
   (envelope + power, base speed annotated). Source: `data` (what `jmag_get_result` returns),
   `csv_path` (exported CSVs) or `study` + `table` (full resolution). Returns the PNG plus the
   plotted numbers in text, so you can check them without vision. Needs matplotlib (the
-  `plots` extra); if missing, the error says so.
+  `plots` extra); if missing, the error says so. In a tab- or `;`-separated CSV the comma is the decimal sign:
+  numbers all like `1,500` with no decimal point anywhere are read as 1.5, so check the scale of such a file.
 - `jmag_export_results(study, out_dir)`: one CSV per table written by the bridge (x column + data
   columns, units in headers) - the default choice.
 - `jmag_export_table(study, path, kind=...)`: JMAG's own writers - `all_tables`, `all_cases`

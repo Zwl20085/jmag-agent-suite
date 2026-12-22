@@ -53,13 +53,6 @@
 `ok` 只表示工具运行成功；物理检查是否通过看 `result.passed` / `result.verdict`，尚未检查的结果带有 `result.unverified`。
 其中 hint 就是下一步该做的操作。
 
-每项能力一张图：
-
-| 电机：建模与求解 | 静态场与电感 | 电路 |
-|---|---|---|
-| <img src="docs/images/spm_flux_density.png" width="220" alt="Flux density of a 12-slot 4-pole SPM motor"> | <img src="docs/images/ccore_flux_density.png" width="220" alt="C-core flux density"> | <img src="docs/images/circuit_current_source.png" width="220" alt="Circuit built by jmag_circuit_quick"> |
-| <sub>12s/4p SPM，1500 rpm，由智能体建模并求解。转矩 1.774 Nm，由磁链算得 1.777 Nm。</sub> | <sub>自检用 C 形铁心在峰值电流下（铁心柱约 0.73 T，与 L·I/(N·A) 的预测一致）。</sub> | <sub>由 <code>jmag_circuit_quick</code> 生成的电路，接线已通过 KVL 检查证明。</sub> |
-
 ## 在 JMAG 之外看场
 
 JMAG 的云图导出只是 GUI 截图。
@@ -199,7 +192,7 @@ claude mcp add jmag --scope user -- "$PWD\.venv\Scripts\python.exe" -m jmag_brid
 | 物理不变量（KVL、能量、功率平衡） | Verified | Verified | Verified | Verified | Verified |
 | 齿槽转矩、反电动势、工况点、Ld/Lq（`jmag_experiment`） | Verified | Recipe | Recipe | Recipe | Recipe |
 | 磁钢：给定温度下的线性 Br/µr | Verified | Verified | n/a | n/a | Verified |
-| 磁钢：非线性 B-H 表 | Tool | Tool | n/a | n/a | Tool |
+| 磁钢：非线性 B-H 表 | Tool ¹ | Tool ¹ | n/a | n/a | Tool ¹ |
 | 退磁分析 | Script | Script | n/a | n/a | Script |
 | 场导出和绘图（二维） | Verified | Tool | Tool | Tool | Tool |
 | 铁耗研究和损耗表 | Verified | Tool | Tool | Tool | Tool |
@@ -211,11 +204,21 @@ claude mcp add jmag --scope user -- "$PWD\.venv\Scripts\python.exe" -m jmag_brid
 | 热分析 | Script | Script | Script | Script | Script |
 | 力 / NVH 导出 | Script | Script | Script | n/a | Script |
 
+¹ 该表已在有许可证的 JMAG 23.0 上创建，并逐行回读一致。只有用它求解这一步尚未测试。
+
 “已验证”一列对应 [12 槽 / 4 极 SPM 示例](examples/spm_motor)和自检用 C 形铁心。
 其他器件类型上的“Verified”表示该步骤与器件无关。
 三维静态已在以下模型上验证：两个线性变压器（电感与独立有限元相差 0.9 % 以内）；一台 12 槽 / 10 极轴向磁通 PM 电机
 （线性及深度饱和非线性，整机和周期扇区：磁链 0.2-0.6 %，负载转矩 0.3-1.0 %）；一台带直线端部绕组的径向 SPM
 （磁链 0.1 %，负载转矩 0.2-0.6 %）。详见[三维流程](.claude/skills/jmag-simulation/references/static-3d-basics.md)（另见[旋转电机](.claude/skills/jmag-simulation/references/static-3d-rotating.md)、[非线性钢材](.claude/skills/jmag-simulation/references/static-3d-nonlinear.md)）。三维静态以外的三维分析尚未运行。
+
+以下内容尚未在真实的 JMAG 23.0 上得到证明：
+
+- 效率图（只见过 JMAG 在瞬态研究上拒绝创建），以及写入优化表（读取可用）；
+- `jmag_winding` 的 JMAG 绕组模式（唯一一次在线测试使 Designer 崩溃；默认的 FEM 线圈模式已验证）；
+- 场表格导出（`jmag_export_table(kind="field")`：JMAG 返回 “There is no selected item”）；
+- 同时驱动两个 JMAG 实例；
+- 下文磁钢表格中所写的 `jmag_set_properties` 退磁设置调用。
 
 </details>
 
@@ -360,9 +363,13 @@ MCP client --stdio--> server.py (Python >= 3.10)       tools, run jobs, orchestr
 
 - 仅支持 Windows。开发和验证均基于 **JMAG-Designer 23.0**；其他版本可能需要小幅调整（`jmag_self_test` 和 `jmag_capabilities` 会告诉你）。
 - 场导出仅支持二维平面模型。三维和轴对称模型请用 `jmag_contour_image`（JMAG 自身的渲染）。
-- docstring 中标为未验证的工具（效率图、优化表、JMAG 绕组定义）会回读设置的每个值，但尚未在能运行它们的许可证上运行过。非线性磁钢表会回读，但其求解尚未验证。
+- docstring 中标为未验证的工具和模式会回读设置的每个值，但尚未在真实的 JMAG 上得到证明。主要几项见[在 JMAG-Designer 23.0 上的验证](#在-jmag-designer-230-上的验证)一节的覆盖范围说明。
 - 桥接层没有热分析流程；NVH 力导出是 JMAG 提供的脚本。损耗技能记录了这两者的导出途径。
 - 在线测试中有两个 JMAG API 调用使 Designer 23.0 崩溃（JMAG 绕组定义、场值导出）。除非 `force=true`，桥接层会拒绝执行；`jmag_field_data` 改为直接读取结果文件。
+- 长时间求解前请先保存。求解过程中强行结束 MCP 服务器的整个进程树，可能使 Designer 23.0 崩溃（`ProcessLink.dll` 访问冲突）；客户端正常断开则是安全的。
+- 被取消的研究请重新运行后再使用其结果。桥接层只在下一次运行之前记得这次取消；之后，部分结果可能看起来与完整结果无异。
+- `jmag_plot(csv_path=...)`：在以制表符或 `;` 分隔的文件中，逗号视为小数点。如果所有数字都形如 `1,500`，且全文没有小数点，则按 1.5 读取；仅凭文件本身无法判断。
+- DXF 坐标只有 4 位小数时，`jmag_dxf_inspect` 可能在相切连接处丢失区域。请以 6 位或更多小数导出。
 - 磁钢：线性磁钢和表格化的可逆 B-H 磁钢可以创建并回读。`jmag_create_material` 不支持不可逆点列模型，退磁输出也尚未在已求解的模型上检查过。
 - JMAG 是商业软件。本项目不包含其任何代码或文档。与 JSOL Corporation 无隶属关系。JMAG 是 JSOL Corporation 的商标。
 

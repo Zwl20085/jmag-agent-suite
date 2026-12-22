@@ -30,6 +30,7 @@ Never "fix" by deleting results, killing processes or re-running blindly without
 | "N parts are named ..." (`OpError`) | `jmag_list_parts` | several parts share a name, so the reference is ambiguous -> `jmag_rename_parts` by id or inside point first |
 | Client gave up, `jmag_status` shows `worker.busy` | `jmag_status` | the call is still running in JMAG (`op`, `for_s`) -> wait; do not repeat the call |
 | "a solve is running; only read-only tools are allowed" | `jmag_run_status` | wait, or `jmag_cancel_run` |
+| Run fails: "check write permission of calculation directory" | `jmag_status` (`solver_processes`) | after a cancel or crash a leftover solver can still write into the same calc folder (seen for 7 min) -> wait until it is gone, then run again; `jmag_cleanup` lists solver processes but does not end them |
 | Run never finishes / no progress | `jmag_run_status`, `jmag_status` (`stalled`, `newest_monitor_age_s`) | dialog waiting, huge mesh, Newton stuck -> procedure in `references/dialogs.md` section 3; `jmag_cancel_run` (never kill Designer) |
 | NEGATIVE_ELEMENT_VOLUME | contour/model image with mesh | moving parts on a normal mesh or a part bridging rotor and stator -> slide mesh (`MeshType 1`, `AutoSlide 1`), suppress the gap part |
 | NONLINEAR_NOT_CONVERGED / ITERATION_LIMIT | `convergence.steps_at_iteration_limit` | at current zero-crossings: harmless; at peak load: `NonlinearMaxIteration 50`, refine mesh, shorter step, check B-H |
@@ -58,6 +59,11 @@ Longer explanations and the decision tree for hangs, crashes and wrong results:
   `jmag_status.solver_processes`; `designer_alive: false` = JMAG closed with the solve: reconnect, reopen.
 - Save before a long solve and keep the session open until it ends. If the client kills the server's whole process tree
   mid-solve, Designer crashes when the solve ends (23.0, 2026-12-21); a normal disconnect is safe.
+- `jmag_cancel_run` can block for about 6 min when JMAG's windows do not answer; a second call joins the first. If
+  Designer needs more than 120 s to return after the stop, the bridge ends the runner, and the same crash is possible.
+- Re-run a cancelled study before trusting it. The bridge's own partial-results mark covers its last run only: cancel
+  study A, run study B, check A, and only JMAG's interruption message (English wording, missing in one live run) or, for
+  a Transient run, the step count (RUN_INCOMPLETE; not judged when JMAG retimed the steps) can still flag A.
 - `jmag_cleanup` only kills helpers whose parent Designer is gone. Never kill a Designer the
   engineer opened; ask.
 - A Designer launched by the bridge is detached and survives the agent session; tell the user

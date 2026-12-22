@@ -54,13 +54,6 @@ Every tool answers with `{"ok", "result", "error": {"message", "hint"}, "jmag_me
 and results not yet checked carry `result.unverified`.
 The hint is the next action to take.
 
-One figure per capability:
-
-| Machines: build and solve | Static fields and inductors | Circuits |
-|---|---|---|
-| <img src="docs/images/spm_flux_density.png" width="220" alt="Flux density of a 12-slot 4-pole SPM motor"> | <img src="docs/images/ccore_flux_density.png" width="220" alt="C-core flux density"> | <img src="docs/images/circuit_current_source.png" width="220" alt="Circuit built by jmag_circuit_quick"> |
-| <sub>12s/4p SPM at 1500 rpm, built and solved by the agent. Torque 1.774 Nm vs 1.777 Nm from flux linkage.</sub> | <sub>Self-test C-core at peak current (leg about 0.73 T, as L·I/(N·A) predicts).</sub> | <sub>Circuit from <code>jmag_circuit_quick</code>, wiring proven by the KVL check.</sub> |
-
 ## See the field, outside JMAG
 
 JMAG's contour export is a screenshot of its GUI.
@@ -201,7 +194,7 @@ documented API, not yet run on a licence. **Recipe** = the skill walks the agent
 | Physics invariants (KVL, energy, power balance) | Verified | Verified | Verified | Verified | Verified |
 | Cogging, back-EMF, load point, Ld/Lq (`jmag_experiment`) | Verified | Recipe | Recipe | Recipe | Recipe |
 | Magnets: linear Br/µr at temperature | Verified | Verified | n/a | n/a | Verified |
-| Magnets: nonlinear B-H table | Tool | Tool | n/a | n/a | Tool |
+| Magnets: nonlinear B-H table | Tool ¹ | Tool ¹ | n/a | n/a | Tool ¹ |
 | Demagnetisation analysis | Script | Script | n/a | n/a | Script |
 | Field export and plots (2D) | Verified | Tool | Tool | Tool | Tool |
 | Iron-loss study and loss tables | Verified | Tool | Tool | Tool | Tool |
@@ -213,12 +206,22 @@ documented API, not yet run on a licence. **Recipe** = the skill walks the agent
 | Thermal | Script | Script | Script | Script | Script |
 | Force / NVH export | Script | Script | Script | n/a | Script |
 
+¹ The table was created on a licensed JMAG 23.0 and read back row for row. Only solving with it is untested.
+
 The verified column is the [12-slot / 4-pole SPM example](examples/spm_motor) and the self-test C-core.
 "Verified" on another device family means the step does not depend on the device.
 3D Static was verified on two linear transformers (L within 0.9 % of independent FE), a 12-slot / 10-pole axial-flux
 PM machine (linear and deep-saturation nonlinear, full model and periodic sector: psi 0.2-0.6 %, load torque 0.3-1.0 %)
 and a radial SPM with straight end windings (psi 0.1 %, load torque 0.2-0.6 %); see the
 [3D workflow](.claude/skills/jmag-simulation/references/static-3d-basics.md) (also [rotating machines](.claude/skills/jmag-simulation/references/static-3d-rotating.md), [nonlinear steel](.claude/skills/jmag-simulation/references/static-3d-nonlinear.md)). Nothing 3D beyond Static has been run.
+
+Not proven on a live JMAG 23.0:
+
+- efficiency maps (only JMAG's refusal on a Transient study was seen) and writing the optimisation table (reading it works);
+- the JMAG winding mode of `jmag_winding` (its one live test crashed Designer; the default FEM-coil mode is verified);
+- field-table export (`jmag_export_table(kind="field")`: JMAG answered "There is no selected item");
+- two JMAG instances driven side by side;
+- the `jmag_set_properties` demagnetisation calls exactly as the magnets table below writes them.
 
 </details>
 
@@ -370,12 +373,18 @@ fields drawn outside the GUI, and skills that encode how an engineer judges a re
 - Windows only. Developed and verified on **JMAG-Designer 23.0**; other versions may need small adjustments
   (`jmag_self_test` and `jmag_capabilities` tell you).
 - Field export is 2D planar only. For 3D and axisymmetric models use `jmag_contour_image` (JMAG's own rendering).
-- Tools marked unverified in their docstrings (efficiency map, optimisation table, JMAG winding definitions) read back
-  every value they set but have not been run on a licence that exercises them. A nonlinear magnet table is read back,
-  but its solve is not verified.
+- Tools and modes marked unverified in their docstrings read back every value they set, but have not been proven on a
+  live JMAG. The coverage notes under [Verified on JMAG-Designer 23.0](#verified-on-jmag-designer-230) list the main ones.
 - No thermal workflow in the bridge; NVH force export is a JMAG-provided script. The losses skill documents both routes.
 - Two JMAG API calls crashed Designer 23.0 in live tests (JMAG winding definitions, field value exports). The bridge
   refuses them unless `force=true`; `jmag_field_data` reads the result file instead.
+- Save before a long solve. Killing the MCP server's process tree during a solve can crash Designer 23.0 (access violation
+  in `ProcessLink.dll`); a client that just disconnects is safe.
+- Re-run a cancelled study before you use its results. The bridge remembers the cancel only until its next run; after
+  that a partial result can look like a finished one.
+- `jmag_plot(csv_path=...)`: in a tab- or `;`-separated file the comma is the decimal sign. If every number looks like
+  `1,500` and no decimal point appears, it is read as 1.5; nothing in the file can settle it.
+- `jmag_dxf_inspect` can lose regions at tangent junctions when the DXF has only 4 decimals. Export with 6 or more.
 - Magnets: linear and tabulated reversible B-H magnets are built and read back. The irreversible point-array model is not
   covered by `jmag_create_material`, and the demagnetisation outputs have not been checked on a solved model.
 - JMAG is commercial software. This project contains none of its code or documentation. Not affiliated with JSOL

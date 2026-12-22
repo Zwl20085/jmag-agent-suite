@@ -249,8 +249,9 @@ Models: `examples/spm_motor` (12s/4p SPM) and the self-test C-core (812 elements
 - Session lost during a solve, `Load_cogging` (91 steps, solver running about 12 s more). (a) stdin closed by a client
   that kills nothing: the server exits in 0.2 s, the runner worker stays until Run returns, Designer stays alive.
   (b) runner killed, by hand or by the MCP Python client, whose Windows job object ends the whole process tree on exit:
-  the solve goes on, and Designer is gone within 8 s of its end. In the one case looked up in the event log it was an
-  access violation (c0000005) in `ProcessLink.dll`, after `jmag_cancel_run` had stopped a solve whose session was lost.
+  the solve goes on, and Designer is gone within 8 s of its end. The Windows event log holds three such crashes of that
+  evening, each an access violation (c0000005) in `ProcessLink.dll`; one followed a `jmag_cancel_run` that had stopped a
+  solve whose session was lost.
   Unsaved changes are lost; the saved project opened again.
 - `jmonitor` is appended to when the previous run left no result to delete (Designer had crashed mid-solve): 310 old +
   120 new `*End_of_Step` blocks. A run starts at the `*CONTROL_DATA` block of step 1; the bridge counts from the last one.
