@@ -55,10 +55,51 @@ def test_second_cancel_after_a_client_timeout_never_claims_complete_results(br, 
 
     c, st, chk = asyncio.run(go())
     assert pressed == ["Abort", "Yes, and open results"]
-    assert not any("complete" in s for s in c["steps"]) and any("partial" in s for s in c["steps"])
+    assert not any("complete" in s for s in c["steps"]) and "joined" in c["steps"][0]
     assert st["ok"] is False and st["cancelled"] is True and "RUN_INTERRUPTED" in chk["result"]["hint"]
     third = asyncio.run(server.jmag_cancel_run())
     assert third["ok"] is False and "partial" in third["error"]["hint"]
+
+
+def test_two_cancels_at_once_are_one_stop(br, monkeypatch):  # noqa: F811
+    """Seen live on 23.0: both pressed Abort and killed the solver, and Designer went down when the runner was released."""
+    pressed, _ = _dialogs(monkeypatch)
+    killed = []
+    monkeypatch.setattr(server.solver_monitor, "solver_processes", lambda *a, **k: [] if killed else [{"pid": 7}])
+    monkeypatch.setattr(server.solver_monitor, "kill_solver", lambda folder: killed.append(7) or Runner.release.set() or [7])
+    real = asyncio.sleep
+    monkeypatch.setattr(server.asyncio, "sleep", lambda s: real(0.01))
+
+    async def go():
+        await server.jmag_run("Load", wait_seconds=0)
+        br.job["folder"] = "C:/w/Case1"
+        return await asyncio.gather(server.jmag_cancel_run(), server.jmag_cancel_run(), server.jmag_cancel_run())
+
+    a, b, c = asyncio.run(go())
+    assert pressed == ["Abort", "Yes, and open results"] and killed == [7]
+    assert b["steps"][1:] == c["steps"][1:] == a["steps"] and "joined" in b["steps"][0]
+
+
+@pytest.mark.parametrize("alive", [True, False])
+def test_runner_is_kept_while_designer_still_returns_from_run(br, monkeypatch, alive):  # noqa: F811
+    """Designer needs over 30 s to load the results of a stopped run; killing its runner meanwhile can crash it."""
+    monkeypatch.setattr(ops, "pid_alive", lambda pid: alive)
+    _dialogs(monkeypatch)
+    real, polls = asyncio.sleep, []
+
+    async def sleep(s):
+        polls.append(s)
+        if len(polls) == 150:                   # 75 s after the stop
+            Runner.release.set()
+        await real(0.05 if len(polls) >= 150 else 0)
+    monkeypatch.setattr(server.asyncio, "sleep", sleep)
+
+    async def go():
+        await server.jmag_run("Load", wait_seconds=0)
+        polls.clear()
+        return await server.jmag_cancel_run()
+    steps = asyncio.run(go())["steps"]
+    assert any("released the runner" in s for s in steps) is not alive
 
 
 def test_kill_attempt_counts_as_a_sent_stop(br, monkeypatch):  # noqa: F811

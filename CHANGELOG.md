@@ -40,6 +40,8 @@ JMAG-Designer 23.0 (self-test, `examples/spm_motor`, `tests/live`, 2026-12-21; n
 - Two parallel `jmag_run` calls could both pass the "already running" test; a finishing run froze the event loop.
 - An exception inside a tool reached the client as "Error executing tool" without its text; it is now an envelope with a
   hint. NaN / Inf become null instead of invalid JSON.
+- `jmag_cancel_run`: the runner is kept for up to 120 s (was 30 s) while Designer returns from the stopped run; ending it
+  earlier can crash Designer. The stop goes on when the client gives up on the call, and a second call joins it.
 - A dead Designer is reported as `JmagCrashed` also when its calls merely returned nothing.
 - Failed set-ups no longer leave half-configured conditions, circuits or materials behind; a failed image or table export
   no longer passes off the previous file as the new one; `jmag_quit(save=true)` does not close JMAG when the save failed.

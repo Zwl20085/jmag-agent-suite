@@ -261,6 +261,16 @@ Models: `examples/spm_motor` (12s/4p SPM) and the self-test C-core (812 elements
   solver is still there 10 s after the prompt, and the kill fallback ends it. Designer alive, 166 s in all, no results.
   Left alone, the solver was still writing 7 min after such a cancel. A new Run into that calc folder failed ("Please
   check write permission of calculation directory").
+- Two `jmag_cancel_run` at once on that model (step ~960): both pressed Abort, Designer had not returned from Run 30 s
+  after the kill, the bridge ended the runner, and Designer went down with an access violation in `ProcessLink.dll`
+  (2026-12-21 23:50:50, 1 of 1). Three single cancels also ended the runner after 30 s and Designer survived. Since then
+  calls made meanwhile join the first stop, and the runner is kept for up to 120 s: 5 of 5 cancels on one Designer (3
+  overlapping, 2 with the first call abandoned) ended with the runner's own return, 185-202 s each, Designer alive.
+- With 2001 steps the same model kept its partial results (98 s and 86 s, no kill). One of the two runs came back ok with
+  results and without the "interruption key" message: only the bridge's own record marks such results as partial.
+- `Circuit.DeleteComponent(name)` removes the drawn instance too: `NumInstances` 4 before and after a refused
+  `jmag_circuit_add` of three components, and the exported circuit image is identical. `Study.DeleteCircuit()` leaves
+  `HasCircuit()` false.
 - `Study.DeleteResultCurrentCase()` followed by `Run()` leaves the results of the other design-table cases in place
   (cases 0 and 1 solved, `jmag_run` on case 0, both `has_result` afterwards). `Study.DeleteResult()` was replaced by it.
 - Slide mesh, `CircumferentialDivision` 720 and 121 steps of 3 deg: with `AutoDivision` 1 (the default) JMAG chose its
