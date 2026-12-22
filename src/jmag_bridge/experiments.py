@@ -52,22 +52,33 @@ def _window(x: Sequence[float], y: Sequence[float], period: float) -> tuple[list
     return list(px), list(py)
 
 
+def _short(x: Sequence[float], period: float, what: str) -> str:
+    span = (x[-1] - x[0]) / period if len(x) > 1 and period > 0 else 0.0
+    return (f"the results hold {len(x)} samples over {span:.3g} of one {what}: no period value can be stated "
+            "(run stopped early, wrong rpm / poles, or too few steps)")
+
+
 def cogging_metrics(t: Sequence[float], torque: Sequence[float], rpm: float, span_mech_deg: float,
                     orders: int = 12) -> dict:
     """Cogging torque over the last ``span_mech_deg`` of rotation: pk-pk, mean, dominant order per revolution."""
     _, y = _window(t, torque, span_mech_deg / (6.0 * rpm))
     if len(y) < 4:
-        return {"error": "fewer than 4 samples in one cogging period"}
+        return {"error": _short(t, span_mech_deg / (6.0 * rpm), "cogging period")}
     h = health.harmonics(y, orders=min(orders, len(y) // 2))
     amps = h.get("amplitudes", [0.0])
     k = max(range(1, len(amps)), key=lambda j: amps[j]) if len(amps) > 1 else 0
     mean = sum(y) / len(y)
-    return {"pk_pk_Nm": max(y) - min(y), "mean_Nm": mean,
+    pk_pk = max(y) - min(y)
+    out = {"pk_pk_Nm": pk_pk, "mean_Nm": mean,
             "rms_ac_Nm": math.sqrt(sum((v - mean) ** 2 for v in y) / len(y)),
             "dominant_order_per_rev": round(k * 360.0 / span_mech_deg, 3) if k else None,
             "dominant_amplitude_Nm": amps[k] if k else None,
             "harmonics_per_period_Nm": [float(f"{a:.4g}") for a in amps[1:]],
             "samples": len(y), "span_mech_deg": span_mech_deg}
+    if abs(mean) > 0.1 * pk_pk:      # the magnets' co-energy is periodic, so the work over one period is zero
+        out["warning"] = (f"mean torque {mean:.4g} Nm is not ~0 against pk-pk {pk_pk:.4g} Nm: this is not pure cogging "
+                          "(current not zero, eddy drag in magnets / iron, wrong slots / poles / rpm, or mesh noise)")
+    return out
 
 
 def back_emf_metrics(t: Sequence[float], fluxes: dict[str, Sequence[float]], f_e: float,
@@ -80,10 +91,12 @@ def back_emf_metrics(t: Sequence[float], fluxes: dict[str, Sequence[float]], f_e
     w = 2 * math.pi * f_e
     phases: dict[str, dict] = {}
     angles = {}
+    short: list[str] = []
     for name, psi in fluxes.items():
         _, y = _window(t, psi, 1.0 / f_e)
         h = health.harmonics(y, orders=min(orders, len(y) // 2))
         if not h:
+            short.append(name)
             continue
         psi_k = h["amplitudes"]
         e_k = [k * w * a for k, a in enumerate(psi_k)]
@@ -100,6 +113,8 @@ def back_emf_metrics(t: Sequence[float], fluxes: dict[str, Sequence[float]], f_e
                 row["E_equals_omega_psi_rel_diff"] = abs(hv["fundamental"] - e1) / e1 if e1 else None
         phases[name] = row
     out: dict[str, Any] = {"electrical_frequency_Hz": f_e, "phases": phases}
+    if short:
+        out["error"] = f"{short}: " + _short(t, 1.0 / f_e, "electrical period")
     e1s = [r["E1_peak_V"] for r in phases.values() if r["E1_peak_V"]]
     if len(e1s) > 1:
         mean = sum(e1s) / len(e1s)
@@ -114,11 +129,11 @@ def back_emf_metrics(t: Sequence[float], fluxes: dict[str, Sequence[float]], f_e
 def load_point_metrics(t: Sequence[float], torque: Sequence[float], f_e: float) -> dict:
     """Torque mean, pk-pk and ripple over the last electrical period."""
     _, y = _window(t, torque, 1.0 / f_e)
-    if not y:
-        return {"error": "no torque samples"}
+    if len(y) < 4:
+        return {"error": _short(t, 1.0 / f_e, "electrical period")}
     mean = sum(y) / len(y)
     pp = max(y) - min(y)
-    h = health.harmonics(y, orders=min(13, len(y) // 2)) if len(y) >= 4 else {}
+    h = health.harmonics(y, orders=min(13, len(y) // 2))
     return {"mean_Nm": mean, "pk_pk_Nm": pp, "ripple_pct": pp / abs(mean) * 100 if mean else None,
             "harmonics_per_electrical_period_Nm": [float(f"{a:.4g}") for a in h.get("amplitudes", [])[1:]],
             "samples": len(y)}
@@ -134,6 +149,13 @@ def dq_currents(amplitude: float, theta_e_deg: float, axis: str) -> tuple[float,
     out = []
     for shift in (0.0, _TWO_THIRDS_PI, -_TWO_THIRDS_PI):
         out.append(amplitude * (math.cos(th - shift) if axis == "d" else -math.sin(th - shift)))
+    return out[0], out[1], out[2]
+
+
+def dq_to_abc(d: float, q: float, theta_e_deg: float) -> tuple[float, float, float]:
+    """Inverse amplitude-invariant Park: x_k = d cos(theta - s_k) - q sin(theta - s_k), s = 0, +120, -120 deg."""
+    th = math.radians(theta_e_deg)
+    out = [d * math.cos(th - s) - q * math.sin(th - s) for s in (0.0, _TWO_THIRDS_PI, -_TWO_THIRDS_PI)]
     return out[0], out[1], out[2]
 
 
@@ -163,6 +185,24 @@ def ld_lq(psi_zero: Sequence[float], psi_d_test: Sequence[float], psi_q_test: Se
 KINDS = ("cogging", "back_emf", "load_point", "inductance_static")
 
 
+class ExperimentFailed(RuntimeError):
+    """The experiment's solve or setup failed: the server returns ok=false with this message, hint and data."""
+
+    def __init__(self, message: str, hint: str, data: dict | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.hint = hint
+        self.data = data or {}
+
+
+def _leftover_hint(target: str, duplicated: bool) -> str:
+    if not duplicated:
+        return ""
+    return (f" The duplicated study {target!r} is still in the project: fix the setup and re-run it with "
+            f"jmag_run({target!r}) then action='analyze' (params duplicate=false), or remove it with "
+            f"jmag_delete_study(study={target!r}).")
+
+
 def _need(params: dict, *names: str) -> None:
     missing = [n for n in names if params.get(n) is None]
     if missing:
@@ -172,7 +212,8 @@ def _need(params: dict, *names: str) -> None:
 def _ok(env: dict, what: str) -> dict:
     if not env.get("ok"):
         err = env.get("error") or {}
-        raise RuntimeError(f"{what}: {err.get('message')} | hint: {err.get('hint')}")
+        hint = err.get("hint")
+        raise RuntimeError(f"{what}: {err.get('message') or 'failed'}" + (f" | hint: {hint}" if hint else ""))
     return env.get("result") or {}
 
 
@@ -251,7 +292,16 @@ async def _prepare(call: Call, kind: str, study: str, params: dict, model: str |
     target = study
     if params.get("duplicate", True):
         target = params.get("new_study") or f"{study}_{kind}"
-        _ok(await call("duplicate_study", 300, study=study, new_name=target, model=model), "duplicate study")
+        env = await call("duplicate_study", 300, study=study, new_name=target, model=model)
+        if not env.get("ok"):
+            err = env.get("error") or {}
+            msg = str(err.get("message") or "duplicate_study failed")
+            if "already exists" in msg:
+                raise ExperimentFailed(
+                    f"study {target!r} already exists (left by an earlier jmag_experiment?)",
+                    f"pass params new_study='<another name>', or remove it with jmag_delete_study(study={target!r}), "
+                    f"or analyze it as it is with study={target!r}, params duplicate=false, action='analyze'")
+            raise ExperimentFailed(f"duplicate study: {msg}", str(err.get("hint") or "see jmag_messages"))
     setup = _ok(await call("experiment_setup", 300, study=target, zero_current=zero, current_peak=amp,
                            phase_u_deg=params.get("phase_u_deg"), frequency=f_e, rpm=rpm,
                            steps=plan["steps"], time_step=plan["time_step"], source=params.get("source"),
@@ -269,6 +319,7 @@ async def analyze(call: Call, kind: str, study: str, params: dict, model: str | 
         raise ValueError(f"analyze does not apply to {kind!r}")
     if kind == "cogging":
         _need(params, "slots")
+    missing: list[str] = []
     tables = await _list_tables(call, study, model)
     if kind == "cogging":
         tq = await _table(call, study, ["Torque"], model, tables=tables)
@@ -287,12 +338,15 @@ async def analyze(call: Call, kind: str, study: str, params: dict, model: str | 
         if volt:  # probes are named VP_<coil> by jmag_circuit_quick
             vmap = {c: volt["columns"][f"VP_{c}"] for c in psi["columns"] if f"VP_{c}" in volt["columns"]} or None
         out["metrics"] = back_emf_metrics(psi["x"], psi["columns"], f_e, vmap)
+        if not vmap:
+            missing.append("E = omega psi: no VP_<coil> voltage probe columns, so E comes from the flux linkage only")
     elif kind == "load_point":
         tq = await _table(call, study, ["Torque"], model, tables=tables)
         if not tq:
             raise RuntimeError("no 'Torque' table")
         col = params.get("torque_column") or list(tq["columns"])[0]
         out["metrics"] = load_point_metrics(tq["x"], tq["columns"][col], f_e)
+        out["torque_column"] = col
         cur = await _table(call, study, ["LineCurrent", "Circuit Current"], model, tables=tables)
         psi = await _table(call, study, ["FEMCoilFlux", "Coil Flux-Linkage"], model, tables=tables)
         if cur and psi:
@@ -301,6 +355,10 @@ async def analyze(call: Call, kind: str, study: str, params: dict, model: str | 
                 out["power_balance"] = health.power_balance(
                     cur["x"], {c: cur["columns"][c] for c in coils}, {c: psi["columns"][c] for c in coils},
                     tq["columns"][col], rpm, 1.0 / f_e)
+        if "power_balance" not in out:
+            missing.append("power balance: no coil with both a current and a flux-linkage column")
+    if missing:
+        out["checks_missing"] = missing
     est = _estimate(params)
     if est is not None:
         out["estimate"] = est
@@ -338,10 +396,14 @@ async def _inductance(call: Call, study: str, params: dict, model: str | None) -
             raise ValueError(f"not Current conditions of {study!r}: {missing}; Current conditions: {all_current}")
     else:
         names = list(phases)
+        if {n.upper() for n in names} == {"U", "V", "W"}:   # the Park transform needs the sequence, not dict order
+            names = sorted(names, key=str.upper)
         theta = float(params["d_axis_elec_deg"])
         missing = [c for ph in names for c in phases[ph] if c not in all_current]
         if missing:
             raise ValueError(f"not Current conditions of {study!r}: {missing}; Current conditions: {all_current}")
+
+    wanted = conds if params.get("conditions") else [c for ph in names for c in phases[ph]]
 
     async def set_currents(currents: dict[str, float]) -> None:
         for cond, val in currents.items():
@@ -352,6 +414,10 @@ async def _inductance(call: Call, study: str, params: dict, model: str | None) -
         await set_currents({**{c: 0.0 for c in all_current}, **currents})  # every other coil carries 0 A
         _ok(await call("run", float(params.get("timeout_s", 3600)), study=study, overwrite=True, model=model), "static run")
         r = _ok(await call("get_result", 300, study=study, table=table, model=model), "flux of current conditions")
+        lost = sorted(set(wanted) - set(r["columns"]))
+        if lost:                                             # a missing coil side must not count as 0 Wb
+            raise RuntimeError(f"table {table!r} has no column for Current conditions {lost}; it has "
+                               f"{sorted(r['columns'])}")
         return {c: v[-1] for c, v in r["columns"].items()}
 
     async def reset() -> list[str]:
@@ -393,7 +459,11 @@ async def _inductance(call: Call, study: str, params: dict, model: str | None) -
     if out is not None:
         return out
     res = ld_lq(zero, dtest, qtest, amp, theta)
-    if abs(res["psi_pm_q_Wb"]) > 0.1 * abs(res["psi_pm_d_Wb"]) or res["psi_pm_d_Wb"] < 0:
+    psi_test = max(abs(v) for v in (*dtest, *qtest))
+    if math.hypot(res["psi_pm_d_Wb"], res["psi_pm_q_Wb"]) < 1e-3 * psi_test:
+        res["note_no_magnet_flux"] = ("no magnet flux at zero current (reluctance machine, or magnets missing): "
+                                      "d_axis_elec_deg cannot be verified from psi_pm here")
+    elif abs(res["psi_pm_q_Wb"]) > 0.1 * abs(res["psi_pm_d_Wb"]) or res["psi_pm_d_Wb"] < 0:
         res["warning"] = ("the magnet flux is not on +d at this d_axis_elec_deg (q0 not ~0 or d0 < 0): shift the "
                           "angle by the electrical angle of the magnet flux, e.g. +-90 or 180 deg, and repeat")
     return {"kind": "inductance_static", "study": study, "current_A": amp, "d_axis_elec_deg": theta,
@@ -420,14 +490,36 @@ async def run_experiment(kind: str, study: str, params: dict, call: Call,
         _need(params, "slots")
     if action == "analyze":
         return await analyze(call, kind, study, params, model)
-    target, plan, setup = await _prepare(call, kind, study, params, model)
+    duplicated = bool(params.get("duplicate", True))
+    try:
+        target, plan, setup = await _prepare(call, kind, study, params, model)
+    except RuntimeError as e:
+        if isinstance(e, ExperimentFailed):
+            raise
+        target = (params.get("new_study") or f"{study}_{kind}") if duplicated else study
+        raise ExperimentFailed(str(e), "fix the study setup named above." + _leftover_hint(target, duplicated)) from e
     st = await solve(target, float(params.get("wait_seconds", 600)), plan["electrical_frequency_Hz"])
     out: dict[str, Any] = {"kind": kind, "study": target, "plan": plan, "setup": setup}
-    if st.get("state") == "finished":
+    state = st.get("state")
+    if st.get("ok") is False or state == "failed" or st.get("solver_aborted"):
+        err = st.get("error") or {}
+        data = {**out, "run": {k: st.get(k) for k in ("state", "solver_aborted", "elapsed_s", "run", "post",
+                                                     "solver_log_warnings") if k in st}}
+        if st.get("precheck"):
+            data["precheck"] = st["precheck"]
+            msg = f"the pre-run check of {target!r} failed: the solve was not started"
+        elif st.get("solver_aborted"):
+            msg = f"the solve of {target!r} aborted: {err.get('message')}"
+        else:
+            msg = f"the solve of {target!r} failed: {err.get('message') or 'no results'}"
+        hint = (str(err.get("hint") or "read precheck / run above") + "." + _leftover_hint(target, duplicated))
+        raise ExperimentFailed(msg, hint, data)
+    if state == "finished":
         out.update(await analyze(call, kind, target, params, model))
         out["run_health"] = ((st.get("post") or {}).get("health") or {}).get("verdict")
         return out
     out["run"] = {k: st.get(k) for k in ("state", "elapsed_s", "percent", "eta_s", "run", "error") if k in st}
-    out["next"] = (f"poll jmag_run_status; when finished call jmag_experiment(kind={kind!r}, study={target!r}, "
-                   f"params=<same params, duplicate=false>, action='analyze')")
+    if state == "running":
+        out["next"] = (f"poll jmag_run_status; when finished call jmag_experiment(kind={kind!r}, study={target!r}, "
+                       f"params=<same params, duplicate=false>, action='analyze')")
     return out

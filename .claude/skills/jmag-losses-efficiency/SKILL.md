@@ -1,6 +1,6 @@
 ---
 name: jmag-losses-efficiency
-description: Loss, efficiency and temperature work with JMAG-Designer through the jmag MCP tools - iron loss (hysteresis, eddy, excess) via a loss study, copper loss including AC/proximity effects, magnet eddy loss, PWM harmonic losses, material loss data, efficiency maps (EfficiencyMapDefinition), reading loss tables and checking efficiency against the power balance; plus an honest thermal workflow (the bridge has no thermal tooling and JMAG 23 scripting no loss-to-heat API, so losses are exported to Motor-CAD / Icepak / a lumped model). Use when the user asks about losses, efficiency, efficiency maps, heat, temperature rise, hot spots or cooling of a JMAG model.
+description: Losses, efficiency and temperature of a JMAG model. Use for iron loss (hysteresis, eddy), copper or AC / proximity loss, magnet eddy loss, PWM losses, loss studies, efficiency maps, and questions about heating, temperature rise, hot spots or cooling (the bridge has no thermal solver, so this covers loss export to Motor-CAD / Icepak and lumped estimates).
 ---
 
 # Losses, efficiency and temperature
@@ -33,8 +33,9 @@ Details, material data and PWM rules: `references/losses.md`.
 3. `jmag_loss_study(action='create', study=<solved>, name=..., parts=[cores], frequency_hz=f_e,
    reference_steps=[first, last step of the last electrical period])` -> runs in seconds ->
    per-part totals; `action='results'` re-reads them. `frequency_hz` is required in practice
-   (with 0 the solver aborts "Frequency is 0[Hz]"). Rows of loss tables are frequency
-   components; totals sum over rows. Divide by part mass for W/kg.
+   (with 0 the solver aborts "Frequency is 0[Hz]"). In a loss table row 0 (labelled
+   0 Hz) **is the total**; rows 1.. are its frequency components - do not add the rows together.
+   Use `total` / `per_part` from the tool. Divide by part mass for W/kg.
 4. Copper loss by hand at the winding temperature; magnet/bar/AC loss from `Joule Loss`.
 5. Efficiency `eta = P_out / (P_out + P_loss)` (motoring), `P_out = <T> omega_m` with `<T>`
    from the Torque table over the last period.
@@ -53,6 +54,26 @@ invalid object (the error says so). API members: `references/efficiency-map.md`.
 map points with full transient load points + loss study, and check the map's efficiency at
 those points against `P_out / (P_out + P_loss)` from the point runs. Sweeps of your own:
 `jmag-parametric-optimisation`.
+
+### Recipe: efficiency map for an existing IPM `.jproj`
+
+1. `jmag_open_project(<copy>)` -> `jmag_inventory` (is there a solved transient load point? which study) -> `jmag_capabilities`
+   (are the efficiency-map API members listed?).
+2. Try `jmag_efficiency_map(action='create', study=<transient study>)` and read the error. **Unverified** on an
+   existing IPM project: success is not assumed, and an invalid-object error is expected on an ordinary study.
+3. Fallback (own map): `jmag_case_table` over (id, iq) cases; compute the grid of phase currents with
+   `jmag_estimate(kind="dq_to_phase", params={"id": A, "iq": A, "theta_e_deg": deg})` (peak amperes; theta_e = the
+   d-axis electrical angle from the phase-U axis at t = 0). It returns `details.phase_currents_A` and
+   `details.circuit_source` = `{amplitude, phase}`; add amplitude and phase (`PhaseU`) to the table (verified on
+   23.0: i_U(t=0) = amplitude sin(PhaseU); theta_e_deg = the angle of the no-load flux-linkage vector at t = 0,
+   i.e. where `phase_to_dq` of psi_abc(0) gives q = 0); then
+   `jmag_run_cases(method='loop')` and
+   `jmag_loss_study` per case (frequency from the speed).
+4. Read torque and flux per case and convert with
+   `jmag_estimate(kind="phase_to_dq", params={"abc": [U, V, W], "theta_e_deg": deg})` (`details.d`, `details.q`);
+   eta = `P_out / (P_out + P_cu + P_fe + P_mag)` per point, copper by hand at the winding temperature.
+5. Budget: one point costs one transient solve plus a loss study; multiply by the number of cases. Over 50 runs or
+   1 h, ask the user first (as `jmag-parametric-optimisation` says). Validate 3+ points as above.
 
 ## Temperature (honest version)
 

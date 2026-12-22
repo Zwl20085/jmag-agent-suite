@@ -40,14 +40,19 @@ def write_replay_script(rows: list[dict], path: str, install: JmagInstall | None
     home = str(install.home) if install else ""
     python = str(install.python) if install else "python"
     lines = [HEADER.format(n=len(rows), python=python, this=p, worker_dir=worker_dir, home=home)]
+    connected = False
     for r in rows:
         if not r.get("ok") and r.get("op") != "run":
             lines.append(f"# skipped (failed in session): {r['op']} {json.dumps(r.get('args'), default=str)}\n")
             continue
         args = dict(r.get("args") or {})
         if r["op"] == "connect":
-            lines.append('step("connect", {"pid": pid, "launch": pid is None})\n')
+            if not connected:  # later ones re-attached to the same JMAG; without --pid each would launch another
+                lines.append('step("connect", {"pid": pid, "launch": pid is None})\n')
+            connected = True
             continue
-        lines.append(f"step({r['op']!r}, {json.dumps(args, default=str)})\n")
+        connected = connected and r["op"] != "quit_app"
+        # Python literals, not JSON: true / false / null are undefined names in the script
+        lines.append(f"step({r['op']!r}, {json.loads(json.dumps(args, default=str))!r})\n")
     p.write_text("".join(lines), encoding="utf-8")
     return str(p)

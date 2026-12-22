@@ -4,12 +4,14 @@ build-backend = "hatchling.build"
 
 [project]
 name = "jmag-agent-suite"
-version = "0.3.0"
+version = "0.4.1"
 description = "All-in-one JMAG-Designer agent toolkit: MCP server, physics checks and Claude skills for electromagnetic FEA"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
-dependencies = ["mcp>=1.10"]
+# 1.10 - 1.21.0 fail at import with the pydantic pip installs today; up to 1.26 the server stayed alive when its client
+# disconnected during a tool call (tests/test_stdio_shutdown.py).
+dependencies = ["mcp>=1.27"]
 keywords = ["jmag", "fea", "electric-machines", "mcp", "claude", "agents"]
 classifiers = [
   "Programming Language :: Python :: 3",
@@ -18,8 +20,8 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=7", "matplotlib>=3.7"]
-plots = ["matplotlib>=3.7"]
+dev = ["pytest>=7", "matplotlib>=3.8"]
+plots = ["matplotlib>=3.8", "numpy>=1.22"]
 
 [project.urls]
 Homepage = "https://github.com/Zwl20085/jmag-agent-suite"

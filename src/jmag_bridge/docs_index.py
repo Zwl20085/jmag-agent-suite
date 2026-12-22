@@ -13,6 +13,7 @@ import json
 import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 
 from .config import JmagInstall, state_dir
@@ -33,14 +34,19 @@ class DocsIndex:
         self.dir = state_dir() / "docs" / install.version
         self.docs: list[dict] | None = None
         self.api: list[dict] | None = None
+        self._lock = threading.Lock()       # two first searches in parallel must not both decompile the manual
 
     # ------------------------------------------------------------------ build
     def ensure(self) -> dict:
         idx = self.dir / "index.json"
-        if not idx.is_file():
-            self._build()
-        if self.docs is None:
-            self.docs = json.loads(idx.read_text(encoding="utf-8"))
+        with self._lock:
+            if self.docs is None and idx.is_file():
+                try:
+                    self.docs = json.loads(idx.read_text(encoding="utf-8")) or None
+                except ValueError:          # cut off by a killed process: build it again
+                    self.docs = None
+            if self.docs is None:
+                self._build()
         return {"documents": len(self.docs), "cache": str(self.dir)}
 
     def _build(self) -> None:
@@ -59,7 +65,11 @@ class DocsIndex:
                     continue
                 title = text.split("\n", 1)[0][:120]
                 docs.append({"file": f.name, "title": title, "text": text})
-        (self.dir / "index.json").write_text(json.dumps(docs), encoding="utf-8")
+        if not docs:    # never cache an empty index: every later search would silently find nothing
+            raise OSError(f"no manual pages found: {chm} is missing or hh.exe could not decompile it")
+        tmp = self.dir / "index.json.tmp"
+        tmp.write_text(json.dumps(docs), encoding="utf-8")
+        tmp.replace(self.dir / "index.json")
         self.docs = docs
 
     # ------------------------------------------------------------------ search

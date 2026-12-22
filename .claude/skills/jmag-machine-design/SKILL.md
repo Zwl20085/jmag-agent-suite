@@ -1,6 +1,6 @@
 ---
 name: jmag-machine-design
-description: Analytic sizing and plausibility checks for electrical machines and magnetic devices before and after JMAG FEA - air-gap flux density, electric loading and shear stress, winding factor, Kt/Ke, Ld/Lq, slot fill, current density limits, typical tooth/yoke flux densities per steel, and slot/pole combination choice (winding factor, cogging order, periodicity, unbalanced magnetic pull). Use when the user asks to size a motor, choose slots/poles or a winding, check whether a design or an FEA result is plausible, or needs a hand estimate to validate JMAG numbers; pairs with jmag_estimate and jmag_winding_plan.
+description: Size and sanity-check a motor, generator or magnetic device by hand, no FEA needed. Use to choose slots, poles or a winding, estimate air-gap B, Kt, Ke, Ld, Lq, slot fill, current density or tooth and yoke B, or judge whether a design or FEA number is plausible. Uses jmag_estimate and jmag_winding_plan.
 ---
 
 # Machine design and plausibility

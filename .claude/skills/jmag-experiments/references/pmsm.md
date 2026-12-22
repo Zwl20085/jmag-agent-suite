@@ -9,6 +9,22 @@ Contents
 6. Torque vs current angle, MTPA
 7. Torque-speed envelope
 
+**Conventions for `jmag_experiment` (read first)**
+
+- `poles` is the number of poles **2p** (12-slot 4-pole: `slots=12, poles=4`), never pole pairs;
+  `f_e = rpm/60 * poles/2`.
+- `rpm` defaults when omitted: `cogging` 60, `back_emf` / `load_point` 1000. Pass `rpm` for a real operating point.
+- The experiment runs on a duplicate named `<study>_<kind>` (or `new_study`). A second call with the same name
+  is refused by the bridge before JMAG is touched (`ok: false`, hint): pass a fresh `new_study`, remove the old
+  copy with `jmag_delete_study`, or analyze it with `study='<study>_<kind>'`, `duplicate=false`,
+  `action='analyze'` (re-reads a finished solve without re-running it).
+- A refused pre-check, a failed or aborted solve returns `ok: false` with `result.precheck` / `result.run`; the
+  duplicated study is left in the project (the hint names it). `result.next` (poll `jmag_run_status`, then
+  `action='analyze'`) appears only while the solve is still running.
+- Harmonic orders in the returned spectra are limited: `jmag_get_result` returns `harmonic_amplitudes` for orders
+  0..9 by default (index k = order k, [0] = DC); ask for more with `n_harmonics`. A harmonic above the limit is
+  not "zero", it is not reported.
+
 ---
 
 ## 1. Base study: surface-PM motor (Transient2D, rotation, 3-phase)
@@ -68,6 +84,76 @@ Expect: fundamental at `LCM(Q, 2p)` per revolution; mean ~ 0 (no net work over a
 pk-pk: integer-slot q = 1 without skew 3-10 % of rated torque; well-chosen fractional-slot
 (high LCM) < 1-2 %. Cogging is a small difference of large forces: do a mesh study (refine the
 gap, < 5 % change in pk-pk) before believing it.
+
+### 2b. 3D Static per-angle cases (cogging, torque, psi)
+
+`jmag_experiment` works on a 2D transient study. For a machine that needs 3D (axial flux, end
+effects) use 3D Static cases instead, one rotor angle each (`jmag-simulation` ->
+`references/static-3d-rotating.md` section 8; VERIFIED on 23.0, 2026-10-20, 12-slot / 10-pole axial-flux PM):
+1. One merged STEP per angle (stator + rotated rotor + air, gap split into stator / rotor slabs);
+   >= 6 angles per cogging period plus the period end as a repeat check.
+2. Per case: import, rename, materials (magnets: S-3D-7), `SymmetryBoundary` on every outer face
+   or a `RotationPeriodicBoundary` sector (S-3D-6), slit coils with leads + `Current` (S-3D-2),
+   nodal `Torque` on the rotor (S-3D-8; not `Torque_Surface`), mesh, run, read `Torque` and
+   `CoilFlux`. Load: duplicate the study, currents from dq at that angle.
+3. psi_phase = sum polarity x `CoilFlux`; back-EMF from d psi / d theta x omega across the cases.
+
+Expect ~80 s per no-load case at ~620 k elements. Each angle has its own mesh, so cogging carries
+mesh noise (+-0.035 N m on 0.33 N m pk-pk there; the two ends of a period differed by 0.011 N m):
+report pk-pk over the period and the end-of-period mismatch as the noise level. Achieved vs an
+independent 3D FE: psi 0.2-0.6 %, load torque 0.3 %, cogging pk-pk 0.3 %. With nonlinear B-H steel
+(`static-3d-nonlinear.md` section 9: user B-H material, `NonlinearMaxIteration` / `NonlinearTolerance`,
+iterations from `jcgmntr`): about 9 iterations, mesh 30-47 s + solve 120-200 s per case at 622 k
+elements; psi 0.2-0.6 %, load torque 0.6 % at 5 A and 15 A, cogging pk-pk 0.03 %. A 180 deg periodic
+sector's `Torque` is the full-model value (factor 1). Arbitrary (off-grid) rotor angles: the same
+route, one STEP per angle (`static-3d-rotating.md` section 8.9; VERIFIED 2026-10-20 at 0.7 / 1.3 / 2.9 deg:
+psi 0.6 %, load torque 0.3-0.7 %, cogging within 0.019 N m of an independent 3D FE with a mortar
+sliding interface; the off-grid points lie on the cubic through JMAG's own 1 deg points to
+0.007 N m, which is this route's measured noise).
+
+### 2c. 2D Static per-angle cases from rotated DXFs (radial machine)
+
+When a quick static check of a radial machine is wanted without a transient (cross-check of psi and
+torque at a few rotor angles), use one 2D Static study per angle. VERIFIED on 23.0, 2026-10-20, on a
+12-slot / 10-pole radial SPM cross-section (linear steel, B_r 1.2 T magnets, 30 turns per coil
+side) against an independent solver:
+1. Geometry (`jmag-geometry`): one **full** cross-section DXF per rotor angle with the rotor turned
+   in the geometry, plus its labels JSON (no motion in a Static study).
+2. `jmag_new_project`, `jmag_import_dxf`, `jmag_rename_parts` from the labels (check areas; dedupe
+   repeated names first, below), `jmag_create_study(study_type="Static2D")`.
+3. Materials: steel `linear_2000` (or the grade); magnets with pattern `Radial`, origin (0, 0, 0)
+   and `SetOrientation` outward / inward alternating per pole (the run used the custom Linear(Br)
+   magnet of `static-3d-rotating.md` 8.3 through `jmag_exec_python`); coils `Copper`; the rest `Air`.
+4. One `jmag_add_current` per coil side (`turns`, `direction` up / down from the winding table);
+   load study = `jmag_duplicate_study` + `jmag_set_properties(kind="condition")` `Current` = i_phase
+   from the dq currents at that angle.
+5. `SymmetryBoundary` (A_z = 0) on the edges of the outer stator circle and of the bore circle
+   (`SelectEdgeByPosition` in `jmag_exec_python`); `ModelThickness` = stack; mesh control
+   `AirRegion` 0 (the 2D mesh control has it and accepts 0), `AutoMeshSize` 0, `MeshSize` + part
+   sizes; `Energy` 1.
+6. Nodal `Torque` on the rotor parts (`Origin` 0, `Axis2D` 0); after the run read `Torque` and
+   `CoilFlux` by internal key; psi_phase = sum of `CoilFlux` over the up and down sides of the phase
+   (each condition's flux follows its own direction).
+
+Expect 5 s mesh + 2 s solve per study at 20 k elements. Agreement with the independent solver at
+matched mesh sizes: psi 0.03 %, load torque 0.3 %. **Cogging is not converged at that size**:
+going from 20 k to 101 k elements moved the cogging peaks by 30 % while psi moved 0.3 %, so run a
+mesh study before quoting cogging (section 2). Measured on that machine (VERIFIED, 23.0, 2026-10-20;
+peak-to-peak T(1.5 deg) - T(4.5 deg), period 6 deg):
+- Refine the **tooth-tip corners at the slot opening together with the gap**. With the steel /
+  slot-air / coil part size held at 1.5 mm, refining the gap and magnet elements 0.5 -> 0.03125 mm
+  settled at 1.34 N m/m (19 k -> 1.3 M elements); refining the steel / slot air / coils as well
+  (0.5, 0.25, 0.125 mm) took it to 1.28, 1.21, 1.18 and, with the gap at 0.03125 mm, 1.15 N m/m
+  (3.1 M elements). An independent solver converged to within 5 % of that at the same sizes; the
+  value a psi / torque-tuned mesh gives can be 80 % high.
+- Each level is a part-size change only (`Part` mesh conditions); the zero-cogging angles (0, 3,
+  6 deg here) stayed below 0.06 N m/m at every level, a cheap noise check.
+- Cost per study: 2-3 s at 20 k elements, 130-190 s mesh + 80-120 s solve at 1.3 M, about 250 s + 185 s at
+  3.1 M (Ryzen 7 3800X): for the finest levels solve only the two extreme angles. Benign warning: "Check if there are one or more
+independent models that are surrounded by the symmetry boundaries" for a source-free bore disc
+whose whole boundary is `SymmetryBoundary` (its field is zero). Labels trap: a part straddling
+theta = 0 at a rotated angle can appear twice with the same name; rename the second `<name>__2`
+before `jmag_rename_parts` and keep it in the same material and rotor group.
 
 ## 3. Open-circuit back-EMF
 
