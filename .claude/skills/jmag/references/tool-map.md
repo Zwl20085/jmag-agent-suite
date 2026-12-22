@@ -86,7 +86,8 @@ The tool's own description is authoritative for parameters; this file is for fin
   `state: running` while a solver or 'Run Analysis' window exists, else `state: none` (`unknown` when Windows did not
   answer the process query); both ok false.
 - `jmag_cancel_run` - safe cancel (Abort -> answer the prompt -> only then terminate the solver). Also works without a bridge-owned job when the connected JMAG shows a Run Analysis window (verified on 23.0;
-  the study keeps the steps solved so far, flagged RUN_INTERRUPTED / solver_aborted).
+  the study keeps the steps solved so far, flagged RUN_INTERRUPTED / solver_aborted). Blocks up to ~6 min; it goes on when
+  your client gives up on the call, and a second call waits for the same stop.
 - `jmag_solver_report(study)` - solver errors/warnings, element count, calc folder.
 
 ## Standard tests

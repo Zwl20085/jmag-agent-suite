@@ -1497,6 +1497,11 @@ _NOT_VERIFIED_HINT = ("the solver was not verified stopped: check jmag_status.so
                       "solver of this project still runs, wait or end it in Task Manager")
 
 
+#: Half-second polls for Designer to return from Run after the stop. Killing the runner while Designer still works for
+#: it can crash Designer (ProcessLink.dll, seen on 23.0), and loading the results of a stopped run takes over 30 s.
+_CANCEL_POLLS = 240
+
+
 @tool(DESTRUCTIVE)
 async def jmag_cancel_run() -> dict:
     """Stop the running solve safely.
@@ -1512,7 +1517,8 @@ async def jmag_cancel_run() -> dict:
     stopped at step ~800): Abort -> 'Yes, and open results' -> the solver exited by itself within the 10 s wait,
     Designer stayed alive, about 13 s in all. The kill fallback was needed for a 20001-step run that was already
     writing its result files (2026-12-21): JMAG's windows did not answer meanwhile, the solver was terminated after the
-    prompt was answered, Designer stayed alive, 166 s in all. Blocks up to ~4 min in such a case.
+    prompt was answered, Designer stayed alive, 166 s in all. Blocks up to ~6 min in such a case.
+    The stop goes on when your client gives up on this call; a call made meanwhile waits for the same stop.
     The kill fallback only ever targets the solver working in this run's calc folder: if that folder is unknown
     nothing is killed (other solves on the machine survive) and the steps say so. solver_stopped_verified is true
     only when a solver of that folder was seen before Abort and is gone afterwards; false (no folder, or no process
@@ -1523,12 +1529,24 @@ async def jmag_cancel_run() -> dict:
     job = B.job
     if not job:
         return await _cancel_unowned()
+    task = job.get("cancel_task")
+    if task is not None and not task.done():    # two stops at once would press and kill twice: wait for the first
+        out = await asyncio.shield(task)
+        return {**out, "steps": ["joined the jmag_cancel_run that was already stopping this run", *out["steps"]]}
     if job.get("done"):
         r = await _cancel_unowned()     # a later solve started in the GUI of the connected JMAG
         return r if r["ok"] else {"ok": False, "error": {
             "message": "nothing is running", "hint": "the last run of this bridge " + (
                 "was stopped by an earlier jmag_cancel_run: its results are partial" if job.get("stop_sent") else
                 "has finished") + "; jmag_run_status shows it"}}
+    # A task of its own: the stop is carried through to the end when the MCP client gives up on this call.
+    task = job["cancel_task"] = asyncio.ensure_future(_cancel_job(job))
+    return await asyncio.shield(task)
+
+
+async def _cancel_job(job: dict) -> dict:
+    """Stop the solve of `job` (see jmag_cancel_run)."""
+    from .worker.ops import pid_alive
     job["cancel_requested"] = True      # a run still being set up stops before Run; its results are never "finished"
     if job.get("kind") == "cases":  # stop starting new cases; kill target = current case folder
         _cases_cancel_prepare(job)
@@ -1539,9 +1557,11 @@ async def jmag_cancel_run() -> dict:
     if job.get("stop_sent"):
         steps.append("an earlier jmag_cancel_run had already sent the stop: the results of this run are partial")
     verified = await _abort_protocol(job.get("folder"), steps, job.get("pid"), job)
-    for k in range(60):
+    for k in range(_CANCEL_POLLS):
         if job.get("done"):
             break
+        if k >= 60 and k % 10 == 0 and job.get("pid") and not await asyncio.to_thread(pid_alive, job["pid"]):
+            break                       # Designer is gone: nothing will return
         if k % 10 == 9 and "pressed Abort" not in steps:    # the progress window may open only now
             await _press_abort(steps, job.get("pid"), job)
         await asyncio.sleep(0.5)
